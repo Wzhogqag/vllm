@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend for GatedDeltaNet attention."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -78,6 +79,9 @@ class GDNAttentionMetadata:
     batch_ptr: torch.Tensor | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
 
+    # Lengths are shared across groups; physical state IDs must be re-gathered.
+    seq_lens: torch.Tensor | None = None
+
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
@@ -113,6 +117,18 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
+        additional_config = vllm_config.additional_config
+        self.supports_update_block_table = (
+            type(self) is GDNAttentionMetadataBuilder
+            and isinstance(additional_config, dict)
+            and additional_config.get("gdn_metadata_reuse", False) is True
+            and not self.use_spec_decode
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            and not vllm_config.parallel_config.enable_dbo
+        )
+        if self.supports_update_block_table:
+            # Opt into the V2 runner's existing multi-group aligned gather.
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
 
         self.decode_cudagraph_max_bs: int = (
             self.vllm_config.scheduler_config.max_num_seqs * (self.num_spec + 1)
@@ -219,12 +235,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
-        block_table_tensor = mamba_get_block_table_tensor(
-            m.block_table_tensor,
-            m.seq_lens,
-            self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
-        )
+        block_table_tensor = self._get_state_indices(m.block_table_tensor, m.seq_lens)
 
         spec_sequence_masks_cpu: torch.Tensor | None = None
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
@@ -518,8 +529,43 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             nums_dict=nums_dict,
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
+            seq_lens=m.seq_lens,
         )
         return attn_metadata
+
+    def _get_state_indices(
+        self, block_table: torch.Tensor, seq_lens: torch.Tensor
+    ) -> torch.Tensor:
+        aligned = getattr(self, "mamba_aligned_state_indices", None)
+        if aligned is not None:
+            # Consume only this step's precompute, including on the first group.
+            self.mamba_aligned_state_indices = None
+            return aligned[: seq_lens.shape[0]]
+        return mamba_get_block_table_tensor(
+            block_table,
+            seq_lens,
+            self.kv_cache_spec,
+            self.vllm_config.cache_config.mamba_cache_mode,
+        )
+
+    def update_block_table(
+        self,
+        metadata: GDNAttentionMetadata,
+        blk_table: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> GDNAttentionMetadata:
+        """Reuse batch work while deriving this group's physical state IDs."""
+        assert self.supports_update_block_table
+        assert metadata.seq_lens is not None
+        assert metadata.num_spec_decodes == 0
+        states = self._get_state_indices(blk_table, metadata.seq_lens)[:, 0]
+        return replace(
+            metadata,
+            non_spec_state_indices_tensor=states,
+            prefill_state_indices=(
+                states[metadata.num_decodes :] if metadata.num_prefills else None
+            ),
+        )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata

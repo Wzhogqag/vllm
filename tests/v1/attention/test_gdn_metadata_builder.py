@@ -5,7 +5,9 @@ reclassification of non-spec decodes as prefills when spec decodes exist.
 Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,15 +15,14 @@ import torch
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
-    create_vllm_config,
 )
-from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
 
 BLOCK_SIZE = 16
 DEVICE = torch.device("cpu")
@@ -125,19 +126,36 @@ GDN_BUILD_TEST_CASES = {
 def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
+    metadata_reuse: bool = False,
+    mode: str = "none",
+    dbo: bool = False,
 ) -> GDNAttentionMetadataBuilder:
-    """Create a GDNAttentionMetadataBuilder with minimal config."""
-    vllm_config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
-        block_size=BLOCK_SIZE,
+    """Metadata classification needs no model download or weights."""
+    vllm_config = SimpleNamespace(
+        additional_config={"gdn_metadata_reuse": metadata_reuse},
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=(
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if full_cuda_graph
+                else CUDAGraphMode.NONE
+            ),
+            max_cudagraph_capture_size=None,
+        ),
+        speculative_config=(
+            SimpleNamespace(
+                num_speculative_tokens=num_speculative_tokens,
+                parallel_drafting=False,
+            )
+            if num_speculative_tokens
+            else None
+        ),
+        parallel_config=SimpleNamespace(
+            enable_dbo=dbo,
+            decode_context_parallel_size=1,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=256),
+        cache_config=SimpleNamespace(mamba_cache_mode=mode),
     )
-    if full_cuda_graph:
-        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
-    if num_speculative_tokens > 0:
-        vllm_config.speculative_config = SpeculativeConfig(
-            method="ngram",
-            num_speculative_tokens=num_speculative_tokens,
-        )
     mamba_spec = MambaSpec(
         block_size=BLOCK_SIZE,
         shapes=((16, 64),),
@@ -221,3 +239,199 @@ def test_full_cudagraph_spec_metadata_uses_request_count():
     assert meta.spec_query_start_loc.shape == (batch.batch_size + 1,)
     assert meta.num_accepted_tokens is not None
     assert meta.num_accepted_tokens.shape == (batch.batch_size,)
+
+
+@pytest.fixture(autouse=True)
+def cpu_metadata(monkeypatch):
+    """Exercise CPU metadata without downloading a model or initializing CUDA."""
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.utils import torch_utils
+    from vllm.v1.attention.backends import utils as attention_utils
+
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(attention_utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "_resolve_gdn_prefill_backend",
+        lambda _: ("triton", "triton"),
+    )
+
+
+@pytest.fixture
+def reuse_builder():
+    def create(enabled=True, mode="align", graph=False, spec=False, dbo=False):
+        return _create_gdn_builder(
+            num_speculative_tokens=2 if spec else 0,
+            full_cuda_graph=graph,
+            metadata_reuse=enabled,
+            mode=mode,
+            dbo=dbo,
+        )
+
+    return create
+
+
+def _assert_metadata_equal(actual, expected):
+    def compare(left, right):
+        if isinstance(right, torch.Tensor):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+        elif isinstance(right, dict):
+            assert left.keys() == right.keys()
+            for key in right:
+                compare(left[key], right[key])
+        else:
+            assert left == right
+
+    for field in fields(expected):
+        compare(getattr(actual, field.name), getattr(expected, field.name))
+
+
+@pytest.mark.parametrize("mode", ["none", "align", "all"])
+@pytest.mark.parametrize("queries", [[1, 1], [4, 8], [1, 8], [1, 0]])
+def test_gdn_reuse_matches_independent_group_builds(reuse_builder, mode, queries):
+    """Reuse batch work without inheriting another group's physical IDs."""
+    first, second = reuse_builder(mode=mode), reuse_builder(mode=mode)
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[33, 48 if queries[1] else 0], query_lens=queries),
+        BLOCK_SIZE,
+        DEVICE,
+        arange_block_indices=True,
+    )
+    # Cover a non-contiguous table with distinct IDs for the second group.
+    table = torch.arange(12, dtype=torch.int32).reshape(2, 6)[:, ::2] + 100
+    table = torch.stack((table, table), dim=-1)[:, :, 0]
+    other = common.replace(block_table_tensor=table)
+    baseline = reuse_builder(enabled=False, mode=mode).build(0, other)
+    original = first.build(0, common)
+    updated = second.update_block_table(original, table, other.slot_mapping)
+    _assert_metadata_equal(updated, baseline)
+    assert updated is not original
+    if original.num_prefills:
+        assert updated.chunk_indices is original.chunk_indices
+        assert updated.batch_ptr is original.batch_ptr
+    assert not torch.equal(
+        updated.non_spec_state_indices_tensor,
+        original.non_spec_state_indices_tensor,
+    )
+
+
+@pytest.mark.parametrize("changed", ["enabled", "graph", "spec", "dbo"])
+def test_gdn_reuse_preserves_unsupported_paths(reuse_builder, changed):
+    kwargs = {changed: changed != "enabled"}
+    builder = reuse_builder(**kwargs)
+    assert not builder.supports_update_block_table
+    assert not hasattr(builder, "mamba_aligned_state_indices")
+
+
+def test_gdn_aligned_precompute_is_consumed_per_step(reuse_builder):
+    builder = reuse_builder()
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[33, 48], query_lens=[1, 8]),
+        BLOCK_SIZE,
+        DEVICE,
+        arange_block_indices=True,
+    )
+    baseline = reuse_builder(enabled=False).build(0, common)
+    builder.mamba_aligned_state_indices = torch.tensor([[2], [5]], dtype=torch.int32)
+    _assert_metadata_equal(builder.build(0, common), baseline)
+    assert builder.mamba_aligned_state_indices is None
+    next_step = common.replace(block_table_tensor=common.block_table_tensor + 100)
+    _assert_metadata_equal(
+        builder.build(0, next_step),
+        reuse_builder(enabled=False).build(0, next_step),
+    )
+
+
+@pytest.mark.parametrize("enabled,expected_builds", [(False, [1, 1]), (True, [1, 0])])
+def test_v2_gdn_reuse_is_local_to_each_batch(reuse_builder, enabled, expected_builds):
+    """The real V2 builder loop must share once and rebuild on the next step."""
+    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.utils import AttentionGroup
+
+    builders = [reuse_builder(enabled=enabled) for _ in range(2)]
+    groups = []
+    for i, builder in enumerate(builders):
+        builder.build = Mock(wraps=builder.build)
+        group = AttentionGroup(GDNAttentionBackend, [str(i)], builder.kv_cache_spec, 0)
+        group.metadata_builders = [builder]
+        groups.append([group])
+    config = KVCacheConfig(
+        1000,
+        [],
+        [KVCacheGroupSpec([str(i)], b.kv_cache_spec) for i, b in enumerate(builders)],
+    )
+    for offset in (0, 1000):
+        queries = [1, 8] if offset == 0 else [4, 8]
+        common = create_common_attn_metadata(
+            BatchSpec(seq_lens=[33, 48], query_lens=queries),
+            BLOCK_SIZE,
+            DEVICE,
+        )
+        tables = [common.block_table_tensor + offset + i * 100 for i in range(2)]
+        actual = build_attn_metadata(
+            groups,
+            2,
+            sum(queries),
+            common.query_start_loc,
+            common.query_start_loc_cpu,
+            8,
+            common.seq_lens,
+            48,
+            tables,
+            torch.stack([common.slot_mapping] * 2),
+            config,
+        )
+        for i, table in enumerate(tables):
+            expected = reuse_builder(enabled=False).build(
+                0,
+                common.replace(block_table_tensor=table),
+            )
+            _assert_metadata_equal(actual[str(i)], expected)
+    assert [b.build.call_count for b in builders] == [2 * n for n in expected_builds]
+    assert not torch.cuda.is_initialized()
+
+
+def test_v2_gdn_different_group_batches_are_not_shared(reuse_builder):
+    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+    from vllm.v1.worker.utils import AttentionGroup
+
+    class GroupBatches(ModelSpecificAttnMetadata):
+        def __init__(self):
+            self.masks = [torch.tensor([False, True]), torch.tensor([True, True])]
+
+        def get_extra_common_attn_kwargs(self, kv_cache_group_id, num_reqs):
+            return {"is_prefilling": self.masks[kv_cache_group_id]}
+
+    builders = [reuse_builder() for _ in range(2)]
+    groups = []
+    for i, builder in enumerate(builders):
+        builder.build = Mock(wraps=builder.build)
+        group = AttentionGroup(GDNAttentionBackend, [str(i)], builder.kv_cache_spec, 0)
+        group.metadata_builders = [builder]
+        groups.append([group])
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[33, 48], query_lens=[1, 8]),
+        BLOCK_SIZE,
+        DEVICE,
+    )
+    config = KVCacheConfig(
+        1000,
+        [],
+        [KVCacheGroupSpec([str(i)], b.kv_cache_spec) for i, b in enumerate(builders)],
+    )
+    build_attn_metadata(
+        groups,
+        2,
+        9,
+        common.query_start_loc,
+        common.query_start_loc_cpu,
+        8,
+        common.seq_lens,
+        48,
+        [common.block_table_tensor] * 2,
+        torch.stack([common.slot_mapping] * 2),
+        config,
+        model_specific_attn_metadata=GroupBatches(),
+    )
+    assert [b.build.call_count for b in builders] == [1, 1]

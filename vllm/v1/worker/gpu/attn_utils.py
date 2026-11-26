@@ -20,6 +20,7 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
@@ -426,6 +427,8 @@ def build_attn_metadata(
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
+    # Lifetime is one step/ubatch. Query/length inputs are fixed within this call.
+    cached_gdn_metadata: dict[tuple, Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         if not attn_groups[i]:
@@ -477,7 +480,36 @@ def build_attn_metadata(
 
         for attn_group in attn_groups[i]:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
-            if for_cudagraph_capture:
+            reuse_key = None
+            if (
+                not for_cudagraph_capture
+                and isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder)
+                and attn_metadata_builder.supports_update_block_table
+            ):
+                # Model-specific metadata may override is_prefilling per group.
+                prefilling_key = (
+                    (
+                        group_is_prefilling.data_ptr(),
+                        group_is_prefilling.shape,
+                        group_is_prefilling.stride(),
+                        group_is_prefilling.dtype,
+                        group_is_prefilling.device,
+                    )
+                    if group_is_prefilling is not None
+                    else None
+                )
+                reuse_key = (
+                    attn_group.kv_cache_spec,
+                    type(attn_metadata_builder),
+                    attn_group.backend,
+                    attn_metadata_builder.gdn_prefill_backend,
+                    prefilling_key,
+                )
+            if reuse_key is not None and reuse_key in cached_gdn_metadata:
+                metadata = attn_metadata_builder.update_block_table(
+                    cached_gdn_metadata[reuse_key], block_table, slot_mapping
+                )
+            elif for_cudagraph_capture:
                 metadata = attn_metadata_builder.build_for_cudagraph_capture(
                     common_attn_metadata
                 )
@@ -495,6 +527,8 @@ def build_attn_metadata(
                     common_attn_metadata=common_attn_metadata,
                     **attn_metadata_extra_kwargs,
                 )
+            if reuse_key is not None and reuse_key not in cached_gdn_metadata:
+                cached_gdn_metadata[reuse_key] = metadata
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
     return attn_metadata
