@@ -77,6 +77,13 @@ class CacheConfig:
     """Whether block_size was explicitly provided. Derived automatically."""
     user_specified_mamba_block_size: bool = field(default=False, init=False)
     """Whether mamba_block_size was explicitly provided. Derived automatically."""
+    kv_cache_grouping: Literal["auto", "per_layer"] = "auto"
+    """KV cache management grouping. ``auto`` uses the native planner.
+    ``per_layer`` gives each Full Attention or Mamba/GDN cache layer its own
+    block table after native page normalization. Experimental: requires equal
+    normalized page sizes, PP1, and no speculative decoding or KV transfer.
+    This changes allocation granularity, not prefix-hit or recovery semantics.
+    """
     kv_cache_layout: str | None = field(default=None, init=False)
     """Resolved physical KV cache layout name (a ``KVCacheLayout`` member).
 

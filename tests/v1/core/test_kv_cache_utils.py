@@ -92,6 +92,98 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
+def _per_layer_grouping_config(mode="per_layer"):
+    cache = CacheConfig(kv_cache_grouping=mode)
+    cache.kv_cache_layout = "LBNHC"
+    return SimpleNamespace(
+        cache_config=cache,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=None,
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+
+
+@pytest.mark.parametrize("depth", [16, 64])
+def test_per_layer_hybrid_grouping_preserves_pages_and_pool_occupancy(depth):
+    """Splitting a Qwen-style hybrid must change IDs, not per-layer geometry."""
+    full = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    linear = MambaSpec(
+        block_size=4,
+        shapes=((16, 3), (1, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+    )
+    specs = {
+        f"model.layers.{i}.attn": full if i % 4 == 3 else linear
+        for i in range(depth)
+    }
+    native = get_kv_cache_groups(_per_layer_grouping_config("auto"), specs)
+    config = _per_layer_grouping_config()
+    groups = get_kv_cache_groups(config, specs)
+    assert len(native) == 4
+    assert len(groups) == depth
+    assert all(len(group.layer_names) == 1 for group in groups)
+    assert {group.layer_names[0] for group in groups} == set(specs)
+    expected = [
+        (name, kv_cache_utils._get_per_layer_spec(group, name))
+        for group in native
+        for name in group.layer_names
+    ]
+    assert [(g.layer_names[0], g.kv_cache_spec) for g in groups] == expected
+    assert {g.kv_cache_spec.page_size_bytes for g in groups} == {full.page_size_bytes}
+    # Full groups keep two blocks, recurrent groups one checkpoint block.
+    def occupancy(group):
+        blocks = 2 if isinstance(group.kv_cache_spec, FullAttentionSpec) else 1
+        return blocks * len(group.layer_names) * group.kv_cache_spec.page_size_bytes
+
+    assert sum(map(occupancy, native)) == sum(map(occupancy, groups))
+    assert specs[next(iter(specs))] == linear  # Native normalization is not mutated.
+
+    budget = 64 * full.page_size_bytes
+    native_pool = kv_cache_utils.get_kv_cache_config_from_groups(config, native, budget)
+    layer_pool = kv_cache_utils.get_kv_cache_config_from_groups(config, groups, budget)
+    assert layer_pool.num_blocks == native_pool.num_blocks * (depth // 4)
+    assert sum(t.size for t in layer_pool.kv_cache_tensors[:1]) == budget
+
+
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("pipeline_parallel_size", 2, "PP1"),
+        ("speculative_config", object(), "speculative decoding"),
+        ("kv_transfer_config", object(), "KV transfer"),
+        ("disable_hybrid_kv_cache_manager", True, "hybrid KV cache manager"),
+    ],
+)
+def test_per_layer_grouping_rejects_unvalidated_execution_modes(field, value, message):
+    config = _per_layer_grouping_config()
+    target = config
+    if field == "pipeline_parallel_size":
+        target = config.parallel_config
+    elif field == "disable_hybrid_kv_cache_manager":
+        target = config.scheduler_config
+    setattr(target, field, value)
+    with pytest.raises(ValueError, match=message):
+        get_kv_cache_groups(config, {})
+
+
+def test_per_layer_grouping_rejects_sliding_window_semantics():
+    spec = SlidingWindowSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=8,
+    )
+    with pytest.raises(ValueError, match="FullAttentionSpec and MambaSpec"):
+        get_kv_cache_groups(_per_layer_grouping_config(), {"layer": spec})
+
+
 @pytest.mark.parametrize("gpu_block_size", [32, 64])
 @pytest.mark.parametrize("shared_host_pool", [False, True])
 def test_hisparse_hma_uses_resolved_gpu_block_size(

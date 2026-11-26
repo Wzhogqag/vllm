@@ -2249,7 +2249,7 @@ def _ensure_min_page_size(
     return scaled, common_page
 
 
-def get_kv_cache_groups(
+def _get_auto_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
@@ -2342,6 +2342,43 @@ def get_kv_cache_groups(
     _annotate_eagle_groups(vllm_config, kv_cache_spec, groups)
     _warn_if_unannotated_eagle_mamba(vllm_config, groups)
     return groups
+
+
+def get_kv_cache_groups(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> list[KVCacheGroupSpec]:
+    """Plan native groups, optionally splitting each normalized layer out."""
+    per_layer = (
+        getattr(vllm_config.cache_config, "kv_cache_grouping", "auto") == "per_layer"
+    )
+    if per_layer:
+        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            raise ValueError("per_layer grouping requires the hybrid KV cache manager")
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            raise ValueError("per_layer grouping currently requires PP1")
+        if vllm_config.speculative_config is not None:
+            raise ValueError("per_layer grouping does not support speculative decoding")
+        if vllm_config.kv_transfer_config is not None:
+            raise ValueError("per_layer grouping does not support KV transfer")
+
+    groups = _get_auto_kv_cache_groups(vllm_config, kv_cache_spec)
+    if not per_layer or not groups:
+        return groups
+
+    singletons = []
+    for group in groups:
+        for name in group.layer_names:
+            spec = _get_per_layer_spec(group, name)
+            if type(spec) not in (FullAttentionSpec, MambaSpec) or group.host_resident:
+                raise ValueError(
+                    "per_layer grouping only supports device FullAttentionSpec "
+                    "and MambaSpec layers"
+                )
+            singletons.append(replace(group, layer_names=[name], kv_cache_spec=spec))
+    if len({group.kv_cache_spec.page_size_bytes for group in singletons}) != 1:
+        raise ValueError("per_layer grouping requires equal normalized page sizes")
+    return singletons
 
 
 def generate_scheduler_kv_cache_config(

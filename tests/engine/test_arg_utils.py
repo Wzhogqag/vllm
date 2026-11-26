@@ -26,6 +26,15 @@ from vllm.engine.arg_utils import (
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
+@pytest.mark.parametrize("mode", ["auto", "per_layer"])
+def test_kv_cache_grouping_cli(mode, tmp_path):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(
+        parser.parse_args(["--model", str(tmp_path), "--kv-cache-grouping", mode])
+    )
+    assert args.kv_cache_grouping == mode
+
+
 @pytest.mark.parametrize(
     ("type", "value", "expected"),
     [
