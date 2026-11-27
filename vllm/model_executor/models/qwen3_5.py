@@ -273,6 +273,28 @@ class Qwen3_5Model(Qwen3NextModel):
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
 
+    def forward_prefix(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        end_layer: int,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Rebuild historical cache below a layer boundary without logits."""
+        if self.start_layer != 0 or not 0 < end_layer <= self.end_layer:
+            raise ValueError("Prefix recovery requires a local contiguous layer prefix")
+        hidden_states = (
+            inputs_embeds
+            if inputs_embeds is not None
+            else self.embed_input_ids(input_ids)
+        )
+        residual = None
+        for layer in self.layers[:end_layer]:
+            hidden_states, residual = layer(
+                positions=positions, hidden_states=hidden_states, residual=residual
+            )
+        return hidden_states
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # FSE must match construction (Qwen3NextSparseMoeBlock): reroute the
         # shared expert into the extra fused slot only when AITER FSE is both

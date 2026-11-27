@@ -324,6 +324,22 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        from vllm.v1.core.layerwise_recovery import (
+            LayerwiseCacheRecovery,
+            recovery_enabled,
+            validate_recovery_config,
+        )
+
+        self.layerwise_recovery: LayerwiseCacheRecovery | None = None
+        if recovery_enabled(vllm_config):
+            validate_recovery_config(vllm_config, kv_cache_config)
+            self.layerwise_recovery = LayerwiseCacheRecovery(
+                self.kv_cache_manager,
+                min(
+                    self.max_num_scheduled_tokens,
+                    self.scheduler_config.max_num_batched_tokens,
+                ),
+            )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -560,6 +576,28 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        recovery = self.layerwise_recovery
+        if recovery is not None and self._pause_state == PauseState.UNPAUSED:
+            if recovery.active is None and recovery.handoff is None:
+                slots = self.max_num_running_reqs - len(self.running)
+                for candidate in itertools.chain(self.skipped_waiting, self.waiting):
+                    if slots <= 0:
+                        break
+                    if candidate.status not in (
+                        RequestStatus.WAITING,
+                        RequestStatus.PREEMPTED,
+                    ):
+                        continue
+                    recovery.prepare(candidate)
+                    slots -= 1
+                    if recovery.active is not None:
+                        break
+            repair_output = recovery.schedule(None)
+            if repair_output is not None:
+                repair_output.finished_req_ids = self.finished_req_ids
+                self.finished_req_ids = set()
+                self.prev_step_scheduled_req_ids.clear()
+                return repair_output
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -913,6 +951,11 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+
+                if recovery is not None and request_id not in recovery.attempted:
+                    # Examine this admission before scheduling any GPU writes.
+                    # A prior repair may have stopped the bounded pre-scan.
+                    break
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1453,6 +1496,8 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self.layerwise_recovery is not None:
+            self.layerwise_recovery.finish_handoff()
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1876,6 +1921,10 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if scheduler_output.layerwise_recovery_end_layer is not None:
+            assert self.layerwise_recovery is not None
+            self.layerwise_recovery.complete(scheduler_output, model_runner_output)
+            return {}
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -2563,6 +2612,9 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if self.layerwise_recovery is not None:
+            self.layerwise_recovery.forget(request.request_id)
+
         self._inflight_prefills.discard(request)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -2816,6 +2868,11 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.layerwise_recovery is not None:
+            recovery = self.layerwise_recovery
+            if recovery.active is not None:
+                recovery.forget(recovery.active.request.request_id)
+            recovery.finish_handoff()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

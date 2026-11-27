@@ -1675,7 +1675,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
-        skip_compiled = False
+        recovery_end_layer = scheduler_output.layerwise_recovery_end_layer
+        skip_compiled = recovery_end_layer is not None
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
@@ -1724,6 +1725,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_tables,
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
+                **(
+                    {"recovery_end_layer": recovery_end_layer}
+                    if recovery_end_layer is not None
+                    else {}
+                ),
             )
 
             if self.lora_config:
@@ -1801,6 +1807,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             assert block_tables is not None
             attn_groups = self.attn_groups
+            if recovery_end_layer is not None:
+                from vllm.v1.worker.gpu.layerwise_recovery import (
+                    filter_recovery_attn_groups,
+                )
+
+                attn_groups = filter_recovery_attn_groups(
+                    attn_groups, recovery_end_layer
+                )
             if dummy_run and is_profile:
                 # Mamba layers take a cheap warmup path with no metadata;
                 # attention metadata is still built so those kernels tune.
@@ -1945,6 +1959,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
+                    if recovery_end_layer is not None:
+                        from vllm.v1.worker.gpu.layerwise_recovery import (
+                            execute_recovery,
+                        )
+
+                        return execute_recovery(
+                            self, scheduler_output, input_batch, model_inputs
+                        )
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()

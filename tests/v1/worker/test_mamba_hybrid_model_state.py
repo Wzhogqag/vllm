@@ -18,6 +18,44 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 
+def test_recovery_precopy_context_filters_upper_layers_without_renumbering_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
+
+    spec = MambaSpec(block_size=4, shapes=((2, 2),), dtypes=(torch.float32,))
+    # Group order need not be decoder order. Only groups 0 and 2 are below cut.
+    config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"model.layers.{i}.attn"], spec) for i in (0, 6, 1, 5)
+        ],
+    )
+    state = object.__new__(MambaHybridModelState)
+    state._recovery_align_ctx = None
+    state._mamba_state_copy_funcs = {}
+    state.max_num_reqs = 2
+    state.device = torch.device("cpu")
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={})
+    )
+    context = Mock(mamba_group_ids=[0, 2])
+    create = Mock(return_value=context)
+    monkeypatch.setattr(mamba_hybrid.MambaSpecDecodeGPUContext, "create", create)
+    tables = tuple(object() for _ in range(4))
+    assert state._get_recovery_align_ctx(4, config, tables) is context
+    filtered = create.call_args.kwargs["kv_cache_config"]
+    assert [len(g.layer_names) for g in filtered.kv_cache_groups] == [1, 0, 1, 0]
+    assert context.initialize_from_forward_context.call_args.args[-1] == [
+        tables[0],
+        tables[2],
+    ]
+    assert all(len(g.layer_names) == 1 for g in config.kv_cache_groups)
+    assert state._get_recovery_align_ctx(4, config, tables) is context
+    assert create.call_count == 1
+
+
 def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
     state = object.__new__(MambaHybridModelState)
     state.vllm_config = SimpleNamespace(num_speculative_tokens=0)

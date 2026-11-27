@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -28,6 +28,9 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.v1.core.layerwise_recovery import DepthEvictionPolicy
 
 
 class BlockHashToBlockMap:
@@ -173,6 +176,8 @@ class BlockPool:
         self.num_gpu_blocks = num_gpu_blocks
         self.medium = medium
         self.enable_caching = enable_caching
+        # Installed only by the opt-in singleton recovery coordinator.
+        self.layerwise_eviction_policy: DepthEvictionPolicy | None = None
         self.hash_block_size = hash_block_size
         # All kv-cache blocks.
         self.blocks: list[KVCacheBlock] = [
@@ -675,7 +680,12 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        policy = self.layerwise_eviction_policy
+        ret: list[KVCacheBlock] = (
+            self.free_block_queue.popleft_n(num_blocks)
+            if policy is None
+            else policy.take(num_blocks)
+        )
 
         if self._reuse_watchers:
             self._notify_reuse(ret)

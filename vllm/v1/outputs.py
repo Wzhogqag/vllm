@@ -373,6 +373,11 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # Set only after an isolated repair's GPU writes have completed.
+    layerwise_recovery_completed: str | None = None
+    layerwise_recovery_error: str | None = None
+    layerwise_recovery_timings: dict[str, int] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

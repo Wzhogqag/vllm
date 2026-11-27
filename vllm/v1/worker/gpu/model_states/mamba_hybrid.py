@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -94,6 +94,7 @@ class MambaHybridModelState(DefaultModelState):
         # kernel reusing the postprocess copy machinery, so the per-step src
         # columns and the running state_idx are kept GPU-resident.
         self._align_mode = self.cache_config.mamba_cache_mode == "align"
+        self._recovery_align_ctx: tuple[int, MambaSpecDecodeGPUContext] | None = None
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
@@ -186,6 +187,7 @@ class MambaHybridModelState(DefaultModelState):
         block_tables: tuple[torch.Tensor, ...],
         kv_cache_config: KVCacheConfig,
         num_computed_tokens: torch.Tensor,
+        recovery_end_layer: int | None = None,
     ) -> None:
         """Migrate each request's mamba state across block boundaries before the
         forward (V1 align semantics, done on GPU). Runs on real batches only
@@ -200,6 +202,10 @@ class MambaHybridModelState(DefaultModelState):
             return
         mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
         ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
+        if recovery_end_layer is not None:
+            ctx = self._get_recovery_align_ctx(
+                recovery_end_layer, kv_cache_config, block_tables
+            )
 
         # The state-advance + pre-copy kernels run every step; they fast-exit per
         # request when src_col < 0 or src_col == dst_col, so no copy happens on
@@ -228,6 +234,52 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+
+    def _get_recovery_align_ctx(
+        self,
+        end_layer: int,
+        kv_cache_config: KVCacheConfig,
+        block_tables: tuple[torch.Tensor, ...],
+    ) -> MambaSpecDecodeGPUContext:
+        from vllm.v1.core.layerwise_recovery import layer_number
+
+        cached = self._recovery_align_ctx
+        if cached is not None and cached[0] == end_layer:
+            return cached[1]
+        # Keep group IDs/pointers but exclude upper-layer state tensors from
+        # the write set of the fused boundary pre-copy kernel.
+        filtered = replace(
+            kv_cache_config,
+            kv_cache_groups=[
+                replace(
+                    group,
+                    layer_names=[
+                        name
+                        for name in group.layer_names
+                        if layer_number(name) < end_layer
+                    ],
+                )
+                for group in kv_cache_config.kv_cache_groups
+            ],
+        )
+        assert self._mamba_state_copy_funcs is not None
+        ctx = MambaSpecDecodeGPUContext.create(
+            max_num_reqs=self.max_num_reqs,
+            kv_cache_config=filtered,
+            copy_funcs=self._mamba_state_copy_funcs,
+            device=self.device,
+            make_buffer=lambda n, dtype: CpuGpuBuffer(
+                n, dtype=dtype, device=self.device
+            ),
+        )
+        ctx.initialize_from_forward_context(
+            filtered,
+            self.vllm_config.compilation_config.static_forward_context,
+            self._mamba_state_copy_funcs,
+            [block_tables[gid] for gid in ctx.mamba_group_ids],
+        )
+        self._recovery_align_ctx = (end_layer, ctx)
+        return ctx
 
     def prepare_attn(
         self,
