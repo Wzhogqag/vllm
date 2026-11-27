@@ -578,7 +578,7 @@ class Scheduler(SchedulerInterface):
         self.current_step += 1
         recovery = self.layerwise_recovery
         if recovery is not None and self._pause_state == PauseState.UNPAUSED:
-            if recovery.active is None and recovery.handoff is None:
+            if recovery.active is None:
                 slots = self.max_num_running_reqs - len(self.running)
                 for candidate in itertools.chain(self.skipped_waiting, self.waiting):
                     if slots <= 0:
@@ -588,7 +588,7 @@ class Scheduler(SchedulerInterface):
                         RequestStatus.PREEMPTED,
                     ):
                         continue
-                    recovery.prepare(candidate)
+                    recovery.prepare(candidate, allow_allocate=recovery.handoff is None)
                     slots -= 1
                     if recovery.active is not None:
                         break

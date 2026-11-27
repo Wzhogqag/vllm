@@ -231,8 +231,13 @@ def test_compute_failure_with_successful_fence_returns_to_native_cold_path(cache
     req = request()
     seed(manager, req, low=4)
     output = recovery.schedule(req)
-    recovery.complete(output, ack(req, "injected compute failure"))
+    result = ack(req, "injected compute failure")
+    result.layerwise_recovery_timings = {"repair_fence_ns": 1234}
+    recovery.complete(output, result)
     assert recovery.active is None
+    assert recovery.stats["repair_fence_ns"] == 1234
+    assert recovery.stats["repair_attempted_subbatches"] == 1
+    assert recovery.stats["repair_layer_tokens"] == 0
     assert recovery.schedule(req) is None
     assert manager.get_computed_blocks(req)[1] == 0
 
@@ -383,6 +388,30 @@ def test_sparse_recurrent_scratch_uses_only_aligned_chunk_end_columns(cache):
     assert [b.is_null for b in tables[0]] == [True, False, True, False]
     assert not any(b.is_null for b in tables[3])
     assert len(recovery.active.allocated) == 10
+
+
+def test_handoff_allows_cold_peers_but_defers_peers_needing_another_repair(cache):
+    manager, recovery = cache
+    first = request()
+    seed(manager, first, low=4)
+    recovery.max_chunk_tokens = 8
+    output = recovery.schedule(first)
+    recovery.complete(output, ack(first))
+    assert recovery.handoff is not None
+    cold = request("cold", tokens=1)
+    recovery.prepare(cold, allow_allocate=False)
+    assert cold.request_id in recovery.attempted
+    peer = request("peer")
+    peer.block_hashes = [BlockHash(b"x" * 32), BlockHash(b"y" * 32)]
+    seed(manager, peer, low=4)
+    free_before = manager.block_pool.get_num_free_blocks()
+    recovery.prepare(peer, allow_allocate=False)
+    assert recovery.active is None and recovery.handoff is not None
+    assert peer.request_id not in recovery.attempted
+    assert manager.block_pool.get_num_free_blocks() == free_before
+    recovery.finish_handoff()
+    recovery.prepare(peer)
+    assert recovery.active is not None
 
 
 def test_model_prefix_forward_stops_at_cut_and_accepts_prepared_text_embeddings():
@@ -543,12 +572,7 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
             assert data[req.request_id].num_computed_tokens == 8
             assert output.num_scheduled_tokens[req.request_id] == 1
             assert recovery.handoff is None
-        if cancel:
-            assert output.num_scheduled_tokens[other.request_id] == 1
-        else:
-            # The bounded scan stopped at the repair. A later admission is
-            # examined next step, rather than bypassing the recovery policy.
-            assert other.request_id not in output.num_scheduled_tokens
+        assert output.num_scheduled_tokens[other.request_id] == 1
         ids = list(output.num_scheduled_tokens)
         scheduler.update_from_output(
             output,

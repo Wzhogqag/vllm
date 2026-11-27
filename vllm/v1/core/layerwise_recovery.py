@@ -202,7 +202,7 @@ class LayerwiseCacheRecovery:
             hits.append((blocks[0], tokens))
         return hits
 
-    def prepare(self, request: Request) -> None:
+    def prepare(self, request: Request, *, allow_allocate: bool = True) -> None:
         if request.request_id in self.attempted:
             return
         self.attempted.add(request.request_id)
@@ -234,6 +234,12 @@ class LayerwiseCacheRecovery:
                 )
                 if end == 0 or end >= len(self.groups):
                     continue
+                if not allow_allocate:
+                    # Another repaired request owns the handoff. Cold/full-hit
+                    # peers can still enter its normal batch; a peer needing
+                    # repair must be rechecked on the next scheduling turn.
+                    self.attempted.discard(request.request_id)
+                    return
                 retained = list(
                     {
                         b.block_id: b
@@ -356,6 +362,10 @@ class LayerwiseCacheRecovery:
         ):
             raise RuntimeError("Inconsistent layerwise repair completion")
         lease.in_flight = False
+        self.stats["repair_attempted_subbatches"] += 1
+        self.stats["repair_attempted_layer_tokens"] += count * lease.end_layer
+        for name, value in (result.layerwise_recovery_timings or {}).items():
+            self.stats[name] += value
         if lease.cancelled or result.layerwise_recovery_error is not None:
             self.stats["cancelled" if lease.cancelled else "compute_fallbacks"] += 1
             if result.layerwise_recovery_error is not None:
@@ -372,8 +382,6 @@ class LayerwiseCacheRecovery:
             len(self.groups) - lease.end_layer
         )
         self.stats["repair_subbatches"] += 1
-        for name, value in (result.layerwise_recovery_timings or {}).items():
-            self.stats[name] += value
         if lease.computed < lease.num_tokens:
             return
         started = time.perf_counter_ns()
