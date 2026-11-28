@@ -1497,7 +1497,9 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if self.layerwise_recovery is not None:
-            self.layerwise_recovery.finish_handoff()
+            self.layerwise_recovery.finish_handoff(
+                scheduler_output.num_scheduled_tokens
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(

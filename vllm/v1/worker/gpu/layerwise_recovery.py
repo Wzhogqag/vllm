@@ -41,6 +41,7 @@ def execute_recovery(
         raise ValueError("Layerwise recovery requires an isolated request")
     rid = input_batch.req_ids[0]
     started = time.perf_counter_ns()
+    started_cpu = time.thread_time_ns()
     error = None
     try:
         language_model = getattr(runner.model, "language_model", runner.model)
@@ -58,9 +59,11 @@ def execute_recovery(
     runner.kv_connector.finish_forward()
     runner.step_timing.forward_end()
     enqueued = time.perf_counter_ns()
+    enqueued_cpu = time.thread_time_ns()
     # A failing fence raises, withholding the ack and quarantining the lease.
     torch.accelerator.synchronize()
     completed = time.perf_counter_ns()
+    completed_cpu = time.thread_time_ns()
     if scheduler_output.layerwise_recovery_last_chunk or error is not None:
         runner._remove_request(rid)
     return ModelRunnerOutput(
@@ -71,5 +74,7 @@ def execute_recovery(
         layerwise_recovery_timings={
             "repair_enqueue_ns": enqueued - started,
             "repair_fence_ns": completed - enqueued,
+            "repair_enqueue_cpu_ns": enqueued_cpu - started_cpu,
+            "repair_fence_cpu_ns": completed_cpu - enqueued_cpu,
         },
     )

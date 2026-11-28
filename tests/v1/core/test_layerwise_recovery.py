@@ -117,12 +117,17 @@ def test_repair_stays_unpublished_until_last_fenced_chunk_and_native_apc_resumes
     assert second.layerwise_recovery_last_chunk
     recovery.complete(second, ack(req))
     assert recovery.active is None and recovery.handoff is lease
+    recovery.finish_handoff(set())
+    assert recovery.handoff is lease
+    assert all(b.ref_cnt > 0 for b in lease.retained)
     hits, tokens, _ = manager.get_computed_blocks(req)
     assert tokens == 8
     assert all(list(hits.blocks[gid]) == before[gid][0] for gid in range(4, 8))
     # Native admission acquires references before the handoff drops its pins.
     assert manager.allocate_slots(req, 1, tokens, hits) is not None
-    recovery.finish_handoff()
+    recovery.finish_handoff({req.request_id})
+    assert recovery.stats["handoffs_admitted"] == 1
+    assert recovery.stats["handoff_native_cached_tokens"] == 8
     assert all(b.ref_cnt > 0 for b in lease.retained)
     manager.free(req)
     assert recovery.stats["repair_layer_tokens"] == 32
@@ -493,9 +498,11 @@ def test_unsupported_execution_configuration_is_rejected(cache, field):
         validate_recovery_config(config, manager.kv_cache_config)
 
 
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize(
+    "cancel,blocked", [(False, False), (True, False), (False, True)]
+)
 def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
-    cache, tmp_path, monkeypatch, cancel
+    cache, tmp_path, monkeypatch, cancel, blocked
 ):
     """Use a real Scheduler and local config only; no model/network/GPU needed."""
     from transformers import Qwen3_5TextConfig
@@ -550,11 +557,17 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
     )
     recovery = scheduler.layerwise_recovery
     req = request()
-    other = request("other", tokens=1)
+    other = request("other", tokens=9 if blocked else 1)
+    if blocked:
+        other.block_hashes = [BlockHash(bytes([99 + i]) * 32) for i in range(2)]
     seed(scheduler.kv_cache_manager, req, low=4)
     try:
-        scheduler.add_request(req)
-        scheduler.add_request(other)
+        if blocked:
+            scheduler.add_request(other)
+            scheduler.add_request(req)
+        else:
+            scheduler.add_request(req)
+            scheduler.add_request(other)
         output = scheduler.schedule()
         assert output.layerwise_recovery_end_layer == 4
         assert req.num_computed_tokens == other.num_computed_tokens == 0
@@ -564,6 +577,19 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
         scheduler.update_from_output(output, ack(req))
         assert recovery.active is None
         output = scheduler.schedule()
+        if blocked:
+            assert output.num_scheduled_tokens == {other.request_id: 8}
+            assert recovery.handoff is not None
+            assert all(b.ref_cnt > 0 for b in recovery.handoff.allocated)
+            scheduler.update_from_output(
+                output,
+                ModelRunnerOutput(
+                    req_ids=[other.request_id],
+                    req_id_to_index={other.request_id: 0},
+                    sampled_token_ids=[[]],
+                ),
+            )
+            output = scheduler.schedule()
         if cancel:
             assert req.request_id not in output.num_scheduled_tokens
             assert req.request_id in output.finished_req_ids
@@ -572,6 +598,7 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
             assert data[req.request_id].num_computed_tokens == 8
             assert output.num_scheduled_tokens[req.request_id] == 1
             assert recovery.handoff is None
+            assert recovery.stats["handoff_native_cached_tokens"] == 8
         assert output.num_scheduled_tokens[other.request_id] == 1
         ids = list(output.num_scheduled_tokens)
         scheduler.update_from_output(
@@ -608,3 +635,161 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
     finally:
         scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
         scheduler.shutdown()
+
+
+def checkpoint_seed(manager, recovery, rid, session, salt):
+    req = request(rid)
+    req.session_id = session
+    req.block_hashes = [BlockHash(bytes([salt + i]) * 32) for i in range(2)]
+    seed(manager, req)
+    recovery.observe_checkpoints(req, 8)
+    assert recovery._checkpoint_key(req, 8) in recovery.policy.records
+    return req
+
+
+def test_checkpoint_lru_retires_old_whole_boundary_before_last_layers(cache):
+    manager, recovery = cache
+    old = checkpoint_seed(manager, recovery, "old", "session", 10)
+    new = checkpoint_seed(manager, recovery, "new", "session", 20)
+    pool = manager.block_pool
+    bare = [
+        b for b in pool.free_block_queue.get_all_free_blocks() if b.block_hash is None
+    ]
+    pool.touch(bare)
+    allocated = []
+    try:
+        allocated = pool.get_new_blocks(1)
+        assert recovery._checkpoint_key(old, 8) not in recovery.policy.records
+        assert recovery._checkpoint_key(new, 8) in recovery.policy.records
+        assert all(n == 0 for _, n in recovery._hits(old, 8))
+        assert all(n == 8 for _, n in recovery._hits(new, 8))
+        assert recovery.policy.counters["older_checkpoints_retired"] == 1
+        assert recovery.policy.counters["last_checkpoint_layer_pages"] == 0
+    finally:
+        pool.free_blocks(allocated + bare)
+
+
+def test_last_checkpoint_falls_back_to_actual_layer_depth_only(cache):
+
+    manager, recovery = cache
+    req = checkpoint_seed(manager, recovery, "only", "session", 10)
+    pool = manager.block_pool
+    bare = [
+        b for b in pool.free_block_queue.get_all_free_blocks() if b.block_hash is None
+    ]
+    pool.touch(bare)
+    allocated = []
+    recovery.policy.depths = (4, 0, 5, 1, 6, 2, 7, 3)
+    try:
+        allocated = pool.get_new_blocks(1)
+        assert recovery.policy.fallback_by_depth[0] == 1
+        assert recovery.policy.counters["older_checkpoints_retired"] == 0
+        assert recovery._hits(req, 8)[1][1] == 0
+        assert recovery._hits(req, 8)[7][1] == 8
+        assert allocated[0].block_hash is None
+    finally:
+        pool.free_blocks(allocated + bare)
+
+
+def test_recent_hit_changes_checkpoint_lru_not_token_or_group_order(cache):
+    manager, recovery = cache
+    old = checkpoint_seed(manager, recovery, "old", "session", 10)
+    new = checkpoint_seed(manager, recovery, "new", "session", 20)
+    assert manager.get_computed_blocks(old)[1] == 8
+    pool = manager.block_pool
+    bare = [
+        b for b in pool.free_block_queue.get_all_free_blocks() if b.block_hash is None
+    ]
+    pool.touch(bare)
+    allocated = []
+    try:
+        allocated = pool.get_new_blocks(1)
+        assert recovery._checkpoint_key(old, 8) in recovery.policy.records
+        assert recovery._checkpoint_key(new, 8) not in recovery.policy.records
+        assert all(n == 8 for _, n in recovery._hits(old, 8))
+    finally:
+        pool.free_blocks(allocated + bare)
+
+
+def test_another_sessions_only_checkpoint_is_not_retired_as_an_old_one(cache):
+    manager, recovery = cache
+    only = checkpoint_seed(manager, recovery, "only", "other-session", 5)
+    old = checkpoint_seed(manager, recovery, "old", "session", 10)
+    new = checkpoint_seed(manager, recovery, "new", "session", 20)
+    pool = manager.block_pool
+    bare = [
+        b for b in pool.free_block_queue.get_all_free_blocks() if b.block_hash is None
+    ]
+    pool.touch(bare)
+    allocated = []
+    try:
+        allocated = pool.get_new_blocks(1)
+        assert all(n == 8 for _, n in recovery._hits(only, 8))
+        assert all(n == 8 for _, n in recovery._hits(new, 8))
+        assert recovery._checkpoint_key(old, 8) not in recovery.policy.records
+    finally:
+        pool.free_blocks(allocated + bare)
+
+
+def test_retiring_owner_preserves_shared_last_checkpoint_bytes(cache):
+    manager, recovery = cache
+    old = checkpoint_seed(manager, recovery, "old", "session", 10)
+    new = checkpoint_seed(manager, recovery, "new", "session", 20)
+    shared = request("shared")
+    shared.session_id = "other-session"
+    shared.block_hashes = old.block_hashes.copy()
+    assert manager.get_computed_blocks(shared)[1] == 8
+    old_key = recovery._checkpoint_key(old, 8)
+    assert recovery.policy._retire(old_key) == 0
+    assert recovery.policy.counters["retirement_shared_pages_kept"] > 0
+    assert all(n == 8 for _, n in recovery._hits(shared, 8))
+    assert all(n == 8 for _, n in recovery._hits(new, 8))
+    assert len(recovery.policy.sessions["other-session"]) == 1
+
+
+def test_retirement_preserves_active_references_and_counts_them(cache):
+    manager, recovery = cache
+    old = checkpoint_seed(manager, recovery, "old", "session", 10)
+    checkpoint_seed(manager, recovery, "new", "session", 20)
+    pool = manager.block_pool
+    block = recovery._hits(old, 8)[0][0][-1]
+    old_hash = block.block_hash
+    pool.touch([block])
+    try:
+        recovery.policy._retire(recovery._checkpoint_key(old, 8))
+        assert block.ref_cnt == 1 and block.block_hash == old_hash
+        assert recovery.policy.counters["retirement_referenced_pages_kept"] == 1
+    finally:
+        pool.free_blocks([block])
+
+
+def test_native_hash_invalidation_and_reset_remove_policy_reverse_edges(cache):
+    manager, recovery = cache
+    req = checkpoint_seed(manager, recovery, "only", "session", 10)
+    pool = manager.block_pool
+    key = recovery._checkpoint_key(req, 8)
+    block = recovery._hits(req, 8)[0][0][-1]
+    pool.evict_blocks({block.block_id})
+    assert not recovery.policy.records[key].complete
+    assert block.block_id not in recovery.policy.by_block
+    assert pool.reset_prefix_cache()
+    assert not recovery.policy.records and not recovery.policy.by_block
+    assert not recovery.policy.sessions
+
+
+def test_older_checkpoint_retirement_keeps_prefix_pages_used_by_newer_boundary(cache):
+    manager, recovery = cache
+    old = request("old", tokens=5)
+    old.session_id = "session"
+    seed(manager, old, tokens=4)
+    recovery.observe_checkpoints(old, 4)
+    new = request("new", tokens=9)
+    new.session_id = "session"
+    seed(manager, new, tokens=8)
+    recovery.observe_checkpoints(new, 8)
+    assert len(recovery.policy.sessions["session"]) == 2
+    old_key = recovery._checkpoint_key(old, 4)
+    assert recovery.policy._retire(old_key) == 6  # Six GDN states, shared Full KV kept.
+    assert recovery.policy.counters["retirement_shared_pages_kept"] == 2
+    assert all(n == 8 for _, n in recovery._hits(new, 8))
+    assert len(recovery.policy.sessions["session"]) == 1

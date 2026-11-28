@@ -298,6 +298,11 @@ class KVCacheManager:
                 request.block_hashes, max_cache_hit_length
             )
         )
+        policy = self.block_pool.layerwise_eviction_policy
+        if policy is not None and hasattr(policy, "recovery"):
+            policy.recovery.note_cache_hit(
+                request, computed_blocks, num_new_computed_tokens
+            )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
         # for the reused prefix cache blocks so that external consumers
@@ -795,6 +800,9 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+            policy = self.block_pool.layerwise_eviction_policy
+            if policy is not None and hasattr(policy, "recovery"):
+                policy.recovery.observe_checkpoints(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

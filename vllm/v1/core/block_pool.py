@@ -609,6 +609,9 @@ class BlockPool:
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
+        policy = self.layerwise_eviction_policy
+        if policy is not None and hasattr(policy, "invalidated"):
+            policy.invalidated(block.block_id)
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -857,6 +860,10 @@ class BlockPool:
         # Remove all hashes from all blocks.
         for block in self.blocks:
             block.reset_hash()
+
+        policy = self.layerwise_eviction_policy
+        if policy is not None and hasattr(policy, "reset"):
+            policy.reset()
 
         if self.metrics_collector:
             self.metrics_collector.reset()

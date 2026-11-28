@@ -177,12 +177,76 @@ class LayerwiseCacheRecovery:
         if self.max_chunk_tokens == 0:
             raise ValueError("Recovery token budget must fit an aligned cache block")
         self.depths = tuple(layer_number(g.layer_names[0]) for g in self.groups)
-        self.policy = DepthEvictionPolicy(self.pool, self.depths)
+        from vllm.v1.core.checkpoint_eviction import CheckpointEvictionPolicy
+
+        self.policy = CheckpointEvictionPolicy(self)
         self.pool.layerwise_eviction_policy = self.policy
+        self.audit_callback = None
+        self.observed: dict[str, dict[int, int]] = {}
+        self.last_native_hit: dict[str, int] = {}
         self.active: RepairLease | None = None
         self.handoff: RepairLease | None = None
         self.attempted: set[str] = set()
         self.stats: Counter[str] = Counter()
+
+    def emit(self, event: str, **data) -> None:
+        if self.audit_callback is not None:
+            self.audit_callback({"event": event, **data})
+
+    def _checkpoint_key(self, request: Request, length: int):
+        if not request.session_id or length <= 0:
+            return None
+        return (
+            request.session_id,
+            request.block_hashes[length // self.pool.hash_block_size - 1],
+        )
+
+    def note_cache_hit(self, request: Request, blocks, length: int) -> None:
+        if (
+            self.handoff is not None
+            and self.handoff.request.request_id == request.request_id
+        ):
+            self.last_native_hit[request.request_id] = length
+        key = self._checkpoint_key(request, length)
+        if key is not None:
+            existing = self.policy.records.get(key)
+            members = (
+                existing.members
+                if existing is not None and existing.complete
+                else {b.block_id for group in blocks for b in group if not b.is_null}
+            )
+            self.policy.register(key, length, members)
+
+    def observe_checkpoints(self, request: Request, computed: int) -> None:
+        if not request.session_id:
+            return
+        started = time.perf_counter_ns()
+        started_cpu = time.thread_time_ns()
+        lengths = {
+            (request.num_prompt_tokens - 1) // self.block_size * self.block_size,
+            request.num_prompt_tokens // self.block_size * self.block_size,
+            request.shared_prefix_boundary // self.block_size * self.block_size,
+        }
+        checked = self.observed.setdefault(request.request_id, {})
+        for length in sorted(lengths):
+            if (
+                length <= 0
+                or length > computed
+                or checked.get(length) == computed // self.block_size
+            ):
+                continue
+            checked[length] = computed // self.block_size
+            key = self._checkpoint_key(request, length)
+            existing = self.policy.records.get(key)
+            if existing is not None and existing.complete:
+                continue
+            hits = self._hits(request, length)
+            if all(n == length for _, n in hits):
+                self.note_cache_hit(
+                    request, tuple(blocks for blocks, _ in hits), length
+                )
+        self.stats["checkpoint_observe_ns"] += time.perf_counter_ns() - started
+        self.stats["checkpoint_observe_cpu_ns"] += time.thread_time_ns() - started_cpu
 
     def _hits(self, request: Request, length: int):
         coordinator = self.manager.coordinator
@@ -215,6 +279,7 @@ class LayerwiseCacheRecovery:
         ):
             return
         started = time.perf_counter_ns()
+        started_cpu = time.thread_time_ns()
         try:
             hits = self._hits(request, request.num_tokens - 1)
             common = self.manager.coordinator.find_longest_cache_hit(
@@ -296,9 +361,22 @@ class LayerwiseCacheRecovery:
                 self.stats["peak_retained_pages"] = max(
                     self.stats["peak_retained_pages"], len(retained)
                 )
+                self.emit(
+                    "repair_plan",
+                    request=request.request_id,
+                    session=request.session_id,
+                    boundary=length,
+                    native_common=common,
+                    end_layer=end,
+                    group_hit_tokens=[n for _, n in exact],
+                    missing_layers=sorted(
+                        self.depths[g] for g, (_, n) in enumerate(exact) if n < length
+                    ),
+                )
                 return
         finally:
             self.stats["plan_ns"] += time.perf_counter_ns() - started
+            self.stats["plan_cpu_ns"] += time.thread_time_ns() - started_cpu
 
     def schedule(self, request: Request | None) -> SchedulerOutput | None:
         if self.handoff is not None:
@@ -385,6 +463,7 @@ class LayerwiseCacheRecovery:
         if lease.computed < lease.num_tokens:
             return
         started = time.perf_counter_ns()
+        started_cpu = time.thread_time_ns()
         try:
             for gid, blocks in enumerate(lease.destinations):
                 if self.depths[gid] >= lease.end_layer:
@@ -403,6 +482,18 @@ class LayerwiseCacheRecovery:
                     block_mask=mask,
                 )
             self.stats["repairs_published"] += 1
+            hits = self._hits(lease.request, lease.num_tokens)
+            if all(n == lease.num_tokens for _, n in hits):
+                self.note_cache_hit(
+                    lease.request, tuple(b for b, _ in hits), lease.num_tokens
+                )
+            self.emit(
+                "repair_publish",
+                request=lease.request.request_id,
+                session=lease.request.session_id,
+                boundary=lease.num_tokens,
+                end_layer=lease.end_layer,
+            )
         except Exception:
             self._release(published=False)
             self.stats["publication_fallbacks"] += 1
@@ -411,11 +502,13 @@ class LayerwiseCacheRecovery:
             self._release(published=True)
         finally:
             self.stats["publish_ns"] += time.perf_counter_ns() - started
+            self.stats["publish_cpu_ns"] += time.thread_time_ns() - started_cpu
 
     def _release(self, *, published: bool) -> None:
         lease = self.active
         assert lease is not None and not lease.in_flight
         started = time.perf_counter_ns()
+        started_cpu = time.thread_time_ns()
         if not published:
             self.pool.evict_blocks({b.block_id for b in lease.allocated})
         if published:
@@ -425,9 +518,12 @@ class LayerwiseCacheRecovery:
             self.pool.free_blocks(lease.retained)
         self.active = None
         self.stats["release_ns"] += time.perf_counter_ns() - started
+        self.stats["release_cpu_ns"] += time.thread_time_ns() - started_cpu
 
     def forget(self, request_id: str) -> None:
         self.attempted.discard(request_id)
+        self.observed.pop(request_id, None)
+        self.last_native_hit.pop(request_id, None)
         if self.handoff is not None and self.handoff.request.request_id == request_id:
             self.finish_handoff()
         if self.active is not None and self.active.request.request_id == request_id:
@@ -436,15 +532,33 @@ class LayerwiseCacheRecovery:
                 self.stats["cancelled"] += 1
                 self._release(published=False)
 
-    def finish_handoff(self) -> None:
+    def finish_handoff(self, admitted=None) -> None:
         """Called after native admission has had an opportunity to pin hits."""
         lease = self.handoff
         if lease is not None:
+            rid = lease.request.request_id
+            if admitted is not None and rid not in admitted:
+                self.stats["handoff_wait_steps"] += 1
+                return
+            if admitted is not None:
+                hit = self.last_native_hit.get(rid, 0)
+                self.stats["handoffs_admitted"] += 1
+                self.stats["handoff_native_cached_tokens"] += hit
+                self.stats["handoff_zero_hit_admissions"] += int(hit == 0)
+                self.emit(
+                    "repair_admission",
+                    request=rid,
+                    session=lease.request.session_id,
+                    published_tokens=lease.num_tokens,
+                    native_cached_tokens=hit,
+                )
             started = time.perf_counter_ns()
+            started_cpu = time.thread_time_ns()
             self.pool.free_blocks(lease.allocated)
             self.pool.free_blocks(lease.retained)
             self.handoff = None
             self.stats["release_ns"] += time.perf_counter_ns() - started
+            self.stats["release_cpu_ns"] += time.thread_time_ns() - started_cpu
 
     def snapshot(self) -> dict:
         return {
@@ -457,4 +571,5 @@ class LayerwiseCacheRecovery:
             ),
             "active": self.active is not None,
             "handoff": self.handoff is not None,
+            "checkpoint_policy": self.policy.snapshot(),
         }
