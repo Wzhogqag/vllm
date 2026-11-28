@@ -88,6 +88,16 @@ class CheckpointEvictionPolicy(DepthEvictionPolicy):
                 self._drop(key)
                 self.counters["checkpoints_exhausted"] += 1
 
+    def relocated(self, source: int, destination: int) -> None:
+        """Native CoW moves hash ownership without invalidating a checkpoint."""
+        keys = self.by_block.pop(source, set())
+        for key in keys:
+            record = self.records[key]
+            record.members.remove(source)
+            record.members.add(destination)
+            self.by_block[destination].add(key)
+        self.counters["checkpoint_members_relocated"] += len(keys)
+
     def reset(self) -> None:
         self.records.clear()
         self.sessions.clear()

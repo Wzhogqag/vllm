@@ -613,6 +613,11 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        policy = self.block_pool.layerwise_eviction_policy
+        if policy is not None and hasattr(policy, "recovery"):
+            policy.recovery.observed.pop(request.request_id, None)
+            policy.recovery.observe_checkpoints(request, request.num_computed_tokens)
+            policy.recovery.observed.pop(request.request_id, None)
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
@@ -645,6 +650,11 @@ class KVCacheManager:
         Returns:
             The request's blocks in allocation order.
         """
+        policy = self.block_pool.layerwise_eviction_policy
+        if policy is not None and hasattr(policy, "recovery"):
+            policy.recovery.observed.pop(request.request_id, None)
+            policy.recovery.observe_checkpoints(request, request.num_computed_tokens)
+            policy.recovery.observed.pop(request.request_id, None)
         return self.coordinator.pop_blocks_for_free(request.request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:

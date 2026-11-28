@@ -182,7 +182,7 @@ class LayerwiseCacheRecovery:
         self.policy = CheckpointEvictionPolicy(self)
         self.pool.layerwise_eviction_policy = self.policy
         self.audit_callback = None
-        self.observed: dict[str, dict[int, int]] = {}
+        self.observed: dict[str, dict[int, tuple[int, bool]]] = {}
         self.last_native_hit: dict[str, int] = {}
         self.active: RepairLease | None = None
         self.handoff: RepairLease | None = None
@@ -223,19 +223,18 @@ class LayerwiseCacheRecovery:
         started = time.perf_counter_ns()
         started_cpu = time.thread_time_ns()
         lengths = {
-            (request.num_prompt_tokens - 1) // self.block_size * self.block_size,
-            request.num_prompt_tokens // self.block_size * self.block_size,
-            request.shared_prefix_boundary // self.block_size * self.block_size,
+            n // self.block_size * self.block_size
+            for n in (
+                *self.manager.coordinator.get_replay_boundaries(request),
+                request.shared_prefix_boundary,
+            )
         }
         checked = self.observed.setdefault(request.request_id, {})
+        stamp = (computed // self.block_size, computed >= request.num_prompt_tokens)
         for length in sorted(lengths):
-            if (
-                length <= 0
-                or length > computed
-                or checked.get(length) == computed // self.block_size
-            ):
+            if length <= 0 or length > computed or checked.get(length) == stamp:
                 continue
-            checked[length] = computed // self.block_size
+            checked[length] = stamp
             key = self._checkpoint_key(request, length)
             existing = self.policy.records.get(key)
             if existing is not None and existing.complete:

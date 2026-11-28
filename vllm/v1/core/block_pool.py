@@ -665,9 +665,21 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
-        for block_hash in self._remove_cached_block_hashes(src_block):
-            # `num_tokens` only applies to the first (primary) insertion.
-            self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
+        policy = self.layerwise_eviction_policy
+        relocate = policy is not None and hasattr(policy, "relocated")
+        if relocate:
+            # No allocation or other scheduling can interleave this native move.
+            # Move the reverse edges first so removing source hashes does not
+            # incorrectly invalidate still-live checkpoint owners.
+            policy.relocated(src_block.block_id, dst_block.block_id)
+        try:
+            for block_hash in self._remove_cached_block_hashes(src_block):
+                # `num_tokens` only applies to the first (primary) insertion.
+                self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
+        except BaseException:
+            if relocate:
+                policy.invalidated(dst_block.block_id)
+            raise
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.

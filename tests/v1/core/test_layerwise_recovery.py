@@ -558,6 +558,7 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
     recovery = scheduler.layerwise_recovery
     req = request()
     other = request("other", tokens=9 if blocked else 1)
+    other.session_id = "lifecycle-cold"
     if blocked:
         other.block_hashes = [BlockHash(bytes([99 + i]) * 32) for i in range(2)]
     seed(scheduler.kv_cache_manager, req, low=4)
@@ -609,6 +610,8 @@ def test_native_scheduler_repair_admission_decode_and_cancel_lifecycle(
                 sampled_token_ids=[[7] for rid in ids],
             ),
         )
+        if blocked:
+            assert recovery._checkpoint_key(other, 8) in recovery.policy.records
         if not cancel:
             output = scheduler.schedule()
             assert output.num_scheduled_tokens == {
@@ -793,3 +796,40 @@ def test_older_checkpoint_retirement_keeps_prefix_pages_used_by_newer_boundary(c
     assert recovery.policy.counters["retirement_shared_pages_kept"] == 2
     assert all(n == 8 for _, n in recovery._hits(new, 8))
     assert len(recovery.policy.sessions["session"]) == 1
+
+
+def test_cow_checkpoint_relocation_keeps_all_session_reverse_owners(cache):
+    manager, recovery = cache
+    original = checkpoint_seed(manager, recovery, "original", "session", 10)
+    shared = request("shared")
+    shared.session_id = "other-session"
+    shared.block_hashes = original.block_hashes.copy()
+    assert manager.get_computed_blocks(shared)[1] == 8
+    pool = manager.block_pool
+    source = recovery._hits(original, 8)[0][0][-1]
+    destination = pool.get_new_blocks(1)[0]
+    try:
+        pool.move_block_hashes(source, destination)
+        assert source.block_id not in recovery.policy.by_block
+        assert len(recovery.policy.by_block[destination.block_id]) == 2
+        for req in (original, shared):
+            key = recovery._checkpoint_key(req, 8)
+            assert recovery.policy.records[key].complete
+            assert destination.block_id in recovery.policy.records[key].members
+            assert all(n == 8 for _, n in recovery._hits(req, 8))
+        assert recovery.policy.counters["checkpoint_members_relocated"] == 2
+    finally:
+        pool.free_blocks([destination])
+
+
+def test_native_allocate_and_free_register_checkpoint_without_manual_observer(cache):
+    manager, recovery = cache
+    req = request("native")
+    req.session_id = "native-session"
+    assert manager.allocate_slots(req, 8) is not None
+    req.num_computed_tokens = 8  # Fake completed GPU work; metadata uses native path.
+    manager.free(req)
+    key = recovery._checkpoint_key(req, 8)
+    assert key in recovery.policy.records
+    assert all(n == 8 for _, n in recovery._hits(req, 8))
+    assert req.request_id not in recovery.observed

@@ -2070,6 +2070,13 @@ class Scheduler(SchedulerInterface):
             if request.has_encoder_inputs:
                 self._free_encoder_inputs(request)
 
+            if self.layerwise_recovery is not None:
+                # Synchronous allocation publishes hash metadata optimistically.
+                # Observe checkpoints only once the actual model result arrives.
+                self.layerwise_recovery.observe_checkpoints(
+                    request, request.num_computed_tokens
+                )
+
             stopped = False
             new_logprobs = None
             new_sampling_mask = None
