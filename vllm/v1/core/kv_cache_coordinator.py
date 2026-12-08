@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
     get_manager_for_kv_cache_spec,
@@ -69,6 +70,7 @@ class KVCacheCoordinator(ABC):
     """
 
     enable_partial_hash_hits = False
+    batch_layer_allocation = False
 
     def __init__(
         self,
@@ -300,6 +302,12 @@ class KVCacheCoordinator(ABC):
         Returns:
             The new allocated blocks.
         """
+        if self.batch_layer_allocation:
+            result = self._allocate_layer_batch(
+                request_id, num_tokens, num_tokens_main_model
+            )
+            if result is not None:
+                return result
         return tuple(
             manager.allocate_new_blocks(
                 request_id,
@@ -310,6 +318,49 @@ class KVCacheCoordinator(ABC):
             )
             for manager in self.single_type_managers
         )
+
+    def _allocate_layer_batch(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> tuple[list[KVCacheBlock], ...] | None:
+        """Batch the common Full/align-Mamba path; keep CoW/checkpoints native."""
+        counts = []
+        for manager in self.single_type_managers:
+            if request_id in manager._partial_hit_reqs:
+                return None
+            if type(manager) is FullAttentionManager:
+                count = max(
+                    cdiv(num_tokens, manager.block_size)
+                    - len(manager.req_to_blocks[request_id]),
+                    0,
+                )
+            elif type(manager) is MambaManager:
+                if (
+                    manager.mamba_cache_mode != "align"
+                    or manager.num_speculative_blocks
+                    or request_id in manager._checkpoints
+                ):
+                    return None
+                count = int(
+                    cdiv(num_tokens_main_model, manager.block_size)
+                    > len(manager.req_to_blocks[request_id])
+                )
+            else:
+                return None
+            counts.append(count)
+        pages = self.block_pool.get_new_blocks(sum(counts)) if any(counts) else []
+        result = []
+        offset = 0
+        for manager, count in zip(self.single_type_managers, counts):
+            result.append(
+                manager.allocate_new_blocks(
+                    request_id,
+                    num_tokens,
+                    num_tokens_main_model,
+                    new_blocks=pages[offset : offset + count],
+                )
+            )
+            offset += count
+        return tuple(result)
 
     def get_replay_boundaries(self, request: Request) -> tuple[int, ...]:
         """Positions a later request replaying this prompt can resume at.

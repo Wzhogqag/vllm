@@ -315,6 +315,24 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_fine_grained_prefix_cache
             ),
         )
+        additional = vllm_config.additional_config
+        batch_allocation = (
+            additional.get("layerwise_batch_allocation", False)
+            if isinstance(additional, dict)
+            else False
+        )
+        if not isinstance(batch_allocation, bool):
+            raise ValueError("layerwise_batch_allocation must be a boolean")
+        if batch_allocation:
+            if (
+                self.cache_config.kv_cache_grouping != "per_layer"
+                or vllm_config.additional_config.get("layerwise_cache_recovery", False)
+                or vllm_config.speculative_config is not None
+            ):
+                raise ValueError(
+                    "layerwise_batch_allocation requires per_layer, no recovery/spec"
+                )
+            self.kv_cache_manager.coordinator.batch_layer_allocation = True
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)

@@ -857,3 +857,123 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+def _batch_test_manager(enabled):
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+
+    full = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    mamba = MambaSpec(
+        block_size=4,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        page_size_padded=full.page_size_bytes,
+        mamba_cache_mode="align",
+    )
+    groups = [
+        KVCacheGroupSpec([f"layer{i}"], full if i % 4 == 3 else mamba) for i in range(8)
+    ]
+    manager = KVCacheManager(
+        KVCacheConfig(
+            num_blocks=129,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups,
+            prefix_cache_retention_interval=0,
+        ),
+        max_model_len=64,
+        scheduler_block_size=4,
+        hash_block_size=4,
+    )
+    manager.coordinator.batch_layer_allocation = enabled
+    return manager
+
+
+def test_layer_batch_preserves_allocation_order_and_state():
+    """Cold, stable and boundary steps must preserve page IDs and free order."""
+    native, batched = (_batch_test_manager(enabled) for enabled in (False, True))
+    for tokens in (1, 4, 5, 8, 9, 16):
+        for manager in (native, batched):
+            # Exercise the allocator after the same per-step state/checkpoint setup.
+            coordinator = manager.coordinator
+            coordinator.get_num_blocks_to_allocate(
+                "a",
+                tokens,
+                tuple([] for _ in range(8)),
+                0,
+                max(tokens - 1, 0),
+                0,
+                tokens,
+            )
+            coordinator.allocate_new_blocks("a", tokens, tokens)
+        left = native.coordinator.single_type_managers
+        right = batched.coordinator.single_type_managers
+        assert [[b.block_id for b in m.req_to_blocks["a"]] for m in left] == [
+            [b.block_id for b in m.req_to_blocks["a"]] for m in right
+        ]
+        assert (
+            native.block_pool.get_num_free_blocks()
+            == batched.block_pool.get_num_free_blocks()
+        )
+        for a, b in zip(left, right):
+            if isinstance(a, MambaManager):
+                assert a.last_state_block_idx == b.last_state_block_idx
+                assert a._allocated_block_reqs == b._allocated_block_reqs
+    for manager in (native, batched):
+        manager.coordinator.free("a")
+    assert [b.block_id for b in native.block_pool.get_new_blocks(100)] == [
+        b.block_id for b in batched.block_pool.get_new_blocks(100)
+    ]
+
+
+def test_layer_batch_uses_one_pool_allocation_and_keeps_active_pages(monkeypatch):
+    manager = _batch_test_manager(True)
+    calls = []
+    original = manager.block_pool.get_new_blocks
+
+    def counted(count):
+        calls.append(count)
+        return original(count)
+
+    monkeypatch.setattr(manager.block_pool, "get_new_blocks", counted)
+    coordinator = manager.coordinator
+    blocks = coordinator.allocate_new_blocks("a", 8, 8)
+    assert calls == [10]  # Six Mamba states plus two Full groups with two pages.
+    a_pages = {b.block_id for group in blocks for b in group if not b.is_null}
+    calls.clear()
+    coordinator.allocate_new_blocks("a", 8, 8)
+    assert calls == []
+    b_blocks = coordinator.allocate_new_blocks("b", 8, 8)
+    assert a_pages.isdisjoint(b.block_id for g in b_blocks for b in g if not b.is_null)
+
+
+def test_layer_batch_falls_back_before_allocating_for_checkpoint(monkeypatch):
+    manager = _batch_test_manager(True)
+    coordinator = manager.coordinator
+    linear = coordinator.single_type_managers[0]
+    linear._checkpoints["a"] = (4, 0)
+    calls = []
+    original = manager.block_pool.get_new_blocks
+
+    def counted(count):
+        calls.append(count)
+        return original(count)
+
+    monkeypatch.setattr(manager.block_pool, "get_new_blocks", counted)
+    coordinator.allocate_new_blocks("a", 8, 8)
+    assert len(calls) == 8
+    assert calls[0] == 2
+
+
+def test_layer_batch_partial_hit_fallback_does_not_consume_or_mutate_pages():
+    manager = _batch_test_manager(True)
+    coordinator = manager.coordinator
+    linear = coordinator.single_type_managers[0]
+    source = manager.block_pool.get_new_blocks(1)[0]
+    linear._partial_hit_reqs["a"] = (0, source)
+    before = manager.block_pool.get_num_free_blocks()
+    assert coordinator._allocate_layer_batch("a", 8, 8) is None
+    assert manager.block_pool.get_num_free_blocks() == before
+    assert linear._partial_hit_reqs["a"] == (0, source)

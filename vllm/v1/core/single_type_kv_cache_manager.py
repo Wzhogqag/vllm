@@ -362,7 +362,12 @@ class SingleTypeKVCacheManager(ABC):
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
     def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        *,
+        new_blocks: list[KVCacheBlock] | None = None,
     ) -> list[KVCacheBlock]:
         """
         Allocate new blocks for the request to give it at least `num_tokens`
@@ -378,6 +383,12 @@ class SingleTypeKVCacheManager(ABC):
         Returns:
             The new allocated blocks.
         """
+        if new_blocks is not None:
+            assert request_id not in self._partial_hit_reqs
+            assert len(new_blocks) == max(
+                cdiv(num_tokens, self.block_size) - len(self.req_to_blocks[request_id]),
+                0,
+            )
         cow_blocks: list[KVCacheBlock] = []
         if request_id in self._partial_hit_reqs:
             # Partial hit: redirect the shared tail to a private CoW block.
@@ -396,7 +407,8 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            if new_blocks is None:
+                new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -1807,9 +1819,19 @@ class MambaManager(SingleTypeKVCacheManager):
             return num_new_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        *,
+        new_blocks: list[KVCacheBlock] | None = None,
     ) -> list[KVCacheBlock]:
         assert isinstance(self.kv_cache_spec, MambaSpec)
+        if new_blocks is not None:
+            assert self.mamba_cache_mode == "align"
+            assert self.num_speculative_blocks == 0
+            assert request_id not in self._partial_hit_reqs
+            assert request_id not in self._checkpoints
         if self.mamba_cache_mode != "align":
             # Allocate extra `num_speculative_blocks` blocks for
             # speculative decoding (MTP/EAGLE) with linear attention.
@@ -1886,7 +1908,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 if not blocks_allocated or checkpoint_block:
                     max_new_blocks += self.num_speculative_blocks
                 assert num_new_blocks <= max_new_blocks
-                new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                if new_blocks is None:
+                    new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                else:
+                    assert len(new_blocks) == num_new_blocks
                 returned_blocks = req_blocks[prev_block_len:]
                 if partial_hit is not None:
                     block_idx, source_block = partial_hit
