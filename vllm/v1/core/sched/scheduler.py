@@ -326,11 +326,10 @@ class Scheduler(SchedulerInterface):
         if batch_allocation:
             if (
                 self.cache_config.kv_cache_grouping != "per_layer"
-                or vllm_config.additional_config.get("layerwise_cache_recovery", False)
                 or vllm_config.speculative_config is not None
             ):
                 raise ValueError(
-                    "layerwise_batch_allocation requires per_layer, no recovery/spec"
+                    "layerwise_batch_allocation requires per_layer and no spec"
                 )
             self.kv_cache_manager.coordinator.batch_layer_allocation = True
         # Bind after construction so connectors can access the cache manager.

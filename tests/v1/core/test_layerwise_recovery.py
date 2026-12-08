@@ -31,8 +31,8 @@ from vllm.v1.request import Request, RequestStatus
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.fixture
-def cache():
+@pytest.fixture(params=(False, True), ids=("native-allocation", "batch-allocation"))
+def cache(request):
     full = FullAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
@@ -54,6 +54,7 @@ def cache():
         prefix_cache_retention_interval=0,
     )
     manager = KVCacheManager(config, 32, 4, 4, enable_caching=True)
+    manager.coordinator.batch_layer_allocation = request.param
     recovery = LayerwiseCacheRecovery(manager, max_chunk_tokens=4)
     yield manager, recovery
     if recovery.active is not None:
