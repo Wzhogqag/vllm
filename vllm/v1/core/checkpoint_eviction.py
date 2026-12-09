@@ -29,11 +29,12 @@ class Checkpoint:
 
 
 class CheckpointEvictionPolicy(DepthEvictionPolicy):
-    """Retire older logical checkpoints; slice last checkpoints by layer."""
+    """Track checkpoint ownership and select victims in the configured order."""
 
-    def __init__(self, recovery: "LayerwiseCacheRecovery"):
+    def __init__(self, recovery: "LayerwiseCacheRecovery", *, depth_first: bool):
         super().__init__(recovery.pool, recovery.depths)
         self.recovery = recovery
+        self.depth_first = depth_first
         self.records: OrderedDict[tuple[str, bytes], Checkpoint] = OrderedDict()
         self.sessions: dict[str, set[tuple[str, bytes]]] = defaultdict(set)
         self.by_block: dict[int, set[tuple[str, bytes]]] = defaultdict(set)
@@ -149,6 +150,12 @@ class CheckpointEvictionPolicy(DepthEvictionPolicy):
         return len(reclaimable)
 
     def take(self, count: int) -> list["KVCacheBlock"]:
+        if self.depth_first:
+            started_cpu = time.thread_time_ns()
+            selected = super().take(count)
+            self.selection_cpu_ns += time.thread_time_ns() - started_cpu
+            return selected
+
         from vllm.v1.core.kv_cache_utils import get_group_id
 
         started = time.perf_counter_ns()
@@ -222,7 +229,11 @@ class CheckpointEvictionPolicy(DepthEvictionPolicy):
 
     def snapshot(self) -> dict:
         return {
-            "name": "session_checkpoint_lru_then_layer",
+            "name": (
+                "layer_depth"
+                if self.depth_first
+                else "session_checkpoint_lru_then_layer"
+            ),
             "selection_cpu_ns": self.selection_cpu_ns,
             "counters": dict(self.counters),
             "sessions": len(self.sessions),

@@ -31,8 +31,12 @@ from vllm.v1.request import Request, RequestStatus
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.fixture(params=(False, True), ids=("native-allocation", "batch-allocation"))
+@pytest.fixture(
+    params=((False, False), (True, False)),
+    ids=("native-allocation", "batch-allocation"),
+)
 def cache(request):
+    batch_allocation, depth_first_eviction = request.param
     full = FullAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
@@ -54,8 +58,10 @@ def cache(request):
         prefix_cache_retention_interval=0,
     )
     manager = KVCacheManager(config, 32, 4, 4, enable_caching=True)
-    manager.coordinator.batch_layer_allocation = request.param
-    recovery = LayerwiseCacheRecovery(manager, max_chunk_tokens=4)
+    manager.coordinator.batch_layer_allocation = batch_allocation
+    recovery = LayerwiseCacheRecovery(
+        manager, max_chunk_tokens=4, depth_first_eviction=depth_first_eviction
+    )
     yield manager, recovery
     if recovery.active is not None:
         recovery.active.in_flight = False  # Fake worker has no GPU writes.
@@ -649,6 +655,41 @@ def checkpoint_seed(manager, recovery, rid, session, salt):
     recovery.observe_checkpoints(req, 8)
     assert recovery._checkpoint_key(req, 8) in recovery.policy.records
     return req
+
+
+@pytest.mark.parametrize(
+    "cache", ((False, True), (True, True)), indirect=True, ids=("native", "batch")
+)
+def test_depth_first_evicts_full_and_gdn_before_deeper_layers(cache):
+    manager, recovery = cache
+    old = checkpoint_seed(manager, recovery, "old", "session", 10)
+    new = checkpoint_seed(manager, recovery, "new", "session", 20)
+    pool = manager.block_pool
+    layers_by_page = {
+        block.block_id: layer
+        for req in (old, new)
+        for layer, (blocks, _) in enumerate(recovery._hits(req, 8))
+        for block in blocks
+        if not block.is_null
+    }
+    bare = [
+        b for b in pool.free_block_queue.get_all_free_blocks() if b.block_hash is None
+    ]
+    pool.touch(bare)
+    allocated = []
+    try:
+        allocated = pool.get_new_blocks(10)
+        # Each prefix has one state at each GDN layer and two KV pages at layer 3.
+        victim_layers = [layers_by_page[b.block_id] for b in allocated]
+        assert victim_layers == [0, 0, 1, 1, 2, 2, 3, 3, 3, 3]
+        for req in (old, new):
+            assert [n for _, n in recovery._hits(req, 8)] == [0] * 4 + [8] * 4
+        assert recovery.policy.counters["older_checkpoints_retired"] == 0
+    finally:
+        pool.free_blocks(allocated + bare)
+    recovery.prepare(old)
+    assert recovery.active is not None
+    assert recovery.active.end_layer == 4
 
 
 def test_checkpoint_lru_retires_old_whole_boundary_before_last_layers(cache):

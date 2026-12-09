@@ -168,7 +168,15 @@ class LayerwiseCacheRecovery:
     complete prefix has been atomically published or the lease rolled back.
     """
 
-    def __init__(self, manager: "KVCacheManager", max_chunk_tokens: int):
+    def __init__(
+        self,
+        manager: "KVCacheManager",
+        max_chunk_tokens: int,
+        *,
+        depth_first_eviction: bool = False,
+    ):
+        if not isinstance(depth_first_eviction, bool):
+            raise ValueError("layerwise_depth_first_eviction must be a boolean")
         self.manager = manager
         self.pool = manager.block_pool
         self.groups = manager.kv_cache_config.kv_cache_groups
@@ -179,7 +187,7 @@ class LayerwiseCacheRecovery:
         self.depths = tuple(layer_number(g.layer_names[0]) for g in self.groups)
         from vllm.v1.core.checkpoint_eviction import CheckpointEvictionPolicy
 
-        self.policy = CheckpointEvictionPolicy(self)
+        self.policy = CheckpointEvictionPolicy(self, depth_first=depth_first_eviction)
         self.pool.layerwise_eviction_policy = self.policy
         self.audit_callback = None
         self.observed: dict[str, dict[int, tuple[int, bool]]] = {}

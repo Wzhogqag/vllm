@@ -356,6 +356,11 @@ class Scheduler(SchedulerInterface):
                     self.max_num_scheduled_tokens,
                     self.scheduler_config.max_num_batched_tokens,
                 ),
+                depth_first_eviction=(
+                    additional.get("layerwise_depth_first_eviction", False)
+                    if isinstance(additional, dict)
+                    else False
+                ),
             )
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
