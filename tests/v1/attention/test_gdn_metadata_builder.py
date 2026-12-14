@@ -5,7 +5,9 @@ reclassification of non-spec decodes as prefills when spec decodes exist.
 Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -21,10 +23,102 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
     GDNAttentionMetadataBuilder,
 )
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, MambaSpec
 
 BLOCK_SIZE = 16
 DEVICE = torch.device("cpu")
+
+
+@pytest.mark.parametrize("queries", [[1, 1], [4, 8], [1, 8]])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_per_layer_gdn_metadata(monkeypatch, queries, enabled):
+    """Only batch work is shared, never layer state IDs or previous steps."""
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn
+    from vllm.utils import torch_utils
+    from vllm.v1.attention.backends import utils
+    from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+
+    monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(
+        qwen_gdn_linear_attn,
+        "_resolve_gdn_prefill_backend",
+        lambda _: ("triton", "triton"),
+    )
+    config = SimpleNamespace(
+        additional_config={"hybrid_per_layer": enabled},
+        speculative_config=None,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE, max_cudagraph_capture_size=None
+        ),
+        parallel_config=SimpleNamespace(
+            enable_dbo=False, decode_context_parallel_size=1
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+    )
+    spec = MambaSpec(
+        block_size=BLOCK_SIZE,
+        shapes=((16, 64),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    groups = [KVCacheGroupSpec([name], spec) for name in ("a", "b")]
+    kv = KVCacheConfig(128, [], groups, hybrid_per_layer=enabled)
+    builders = [
+        GDNAttentionMetadataBuilder(spec, g.layer_names, config, DEVICE) for g in groups
+    ]
+    attn_groups = [
+        [
+            SimpleNamespace(
+                layer_names=g.layer_names, get_metadata_builder=Mock(return_value=b)
+            )
+        ]
+        for g, b in zip(groups, builders)
+    ]
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[33, 48], query_lens=queries),
+        BLOCK_SIZE,
+        DEVICE,
+        arange_block_indices=True,
+    )
+    previous = None
+    for step in (0, 1):
+        tables = [common.block_table_tensor + step * 20 + i * 10 for i in range(2)]
+        expected = builders[1].build(0, common.replace(block_table_tensor=tables[1]))
+        if enabled and step == 0:
+            ids = expected.non_spec_state_indices_tensor
+            builders[1].mamba_aligned_state_indices = ids[:, None]
+            tables[1] = torch.zeros_like(tables[1])  # Must use the gathered IDs.
+        result = build_attn_metadata(
+            attn_groups,
+            2,
+            sum(queries),
+            common.query_start_loc,
+            common.query_start_loc_cpu,
+            max(queries),
+            common.seq_lens,
+            48,
+            tables,
+            torch.stack([common.slot_mapping] * 2),
+            kv,
+        )
+        assert getattr(builders[1], "mamba_aligned_state_indices", None) is None
+        assert (
+            result["a"].non_spec_state_indices_tensor[0]
+            != result["b"].non_spec_state_indices_tensor[0]
+        )
+        if expected.num_prefills:
+            assert (result["a"].batch_ptr is result["b"].batch_ptr) == enabled
+            assert result["b"].batch_ptr is not previous
+            previous = result["b"].batch_ptr
+        for field in fields(expected):
+            torch.testing.assert_close(
+                getattr(result["b"], field.name),
+                getattr(expected, field.name),
+                rtol=0,
+                atol=0,
+            )
 
 
 @dataclass

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Backend for GatedDeltaNet attention."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -21,6 +21,7 @@ from vllm.v1.attention.backends.utils import (
     mamba_get_block_table_tensor,
     split_decodes_and_prefills,
 )
+from vllm.v1.core.kv_cache_utils import per_layer_cache_enabled
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
@@ -113,6 +114,16 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
+        self.reuse_batch_metadata = (
+            per_layer_cache_enabled(vllm_config)
+            and not self.use_spec_decode
+            and not self.use_full_cuda_graph
+            and not vllm_config.parallel_config.enable_dbo
+            and kv_cache_spec.mamba_cache_mode == "align"
+        )
+        if self.reuse_batch_metadata:
+            # Opt into the V2 runner's existing multi-group state gather.
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
 
         self.decode_cudagraph_max_bs: int = (
             self.vllm_config.scheduler_config.max_num_seqs * (self.num_spec + 1)
@@ -213,18 +224,35 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         num_accepted_tokens: torch.Tensor | None = None,
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
+        batch_metadata: GDNAttentionMetadata | None = None,
     ) -> GDNAttentionMetadata:
         m = common_attn_metadata
 
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
-        block_table_tensor = mamba_get_block_table_tensor(
-            m.block_table_tensor,
-            m.seq_lens,
-            self.kv_cache_spec,
-            self.vllm_config.cache_config.mamba_cache_mode,
-        )
+        if self.reuse_batch_metadata and self.mamba_aligned_state_indices is not None:
+            block_table_tensor = self.mamba_aligned_state_indices[: m.num_reqs]
+            self.mamba_aligned_state_indices = None
+        else:
+            block_table_tensor = mamba_get_block_table_tensor(
+                m.block_table_tensor,
+                m.seq_lens,
+                self.kv_cache_spec,
+                self.vllm_config.cache_config.mamba_cache_mode,
+            )
+        if batch_metadata is not None:
+            assert self.reuse_batch_metadata and not batch_metadata.num_spec_decodes
+            states = block_table_tensor[:, 0]
+            return replace(
+                batch_metadata,
+                non_spec_state_indices_tensor=states,
+                prefill_state_indices=(
+                    states[batch_metadata.num_decodes :]
+                    if batch_metadata.num_prefills
+                    else None
+                ),
+            )
 
         spec_sequence_masks_cpu: torch.Tensor | None = None
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:

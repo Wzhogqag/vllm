@@ -20,6 +20,7 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import create_fast_prefill_custom_backend
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
@@ -426,6 +427,8 @@ def build_attn_metadata(
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
+    # Query lengths and ordering are fixed only within this microbatch.
+    gdn_batches: dict[tuple, Any] = {}
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         if not attn_groups[i]:
@@ -490,11 +493,30 @@ def build_attn_metadata(
                     if model_specific_attn_metadata is not None
                     else {}
                 )
+                key = None
+                if (
+                    kv_cache_config.hybrid_per_layer
+                    and type(attn_metadata_builder) is GDNAttentionMetadataBuilder
+                    and attn_metadata_builder.reuse_batch_metadata
+                ):
+                    mask = group_is_prefilling
+                    key = (
+                        attn_metadata_builder.kv_cache_spec,
+                        attn_metadata_builder.gdn_prefill_backend,
+                        None
+                        if mask is None
+                        else (mask.data_ptr(), mask.shape, mask.stride()),
+                    )
+                    attn_metadata_extra_kwargs = dict(
+                        attn_metadata_extra_kwargs, batch_metadata=gdn_batches.get(key)
+                    )
                 metadata = attn_metadata_builder.build(
                     common_prefix_len=0,
                     common_attn_metadata=common_attn_metadata,
                     **attn_metadata_extra_kwargs,
                 )
+                if key is not None:
+                    gdn_batches.setdefault(key, metadata)
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
     return attn_metadata
