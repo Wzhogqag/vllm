@@ -302,7 +302,7 @@ class KVCacheCoordinator(ABC):
         """
         if (
             self.kv_cache_config.hybrid_per_layer
-            and num_tokens == num_tokens_main_model
+            and 0 < num_tokens == num_tokens_main_model
         ):
             counts = []
             for manager in self.single_type_managers:
@@ -314,7 +314,9 @@ class KVCacheCoordinator(ABC):
                 # Reserve only after all groups agree. CoW and checkpoints use
                 # the normal path below, without consuming any extra pages.
                 total = sum(counts)
-                pages = self.block_pool.get_new_blocks(total) if total else []
+                if not total:
+                    return tuple([] for _ in counts)
+                pages = self.block_pool.get_new_blocks(total)
                 result = []
                 offset = 0
                 for manager, count in zip(self.single_type_managers, counts):

@@ -362,7 +362,7 @@ class SingleTypeKVCacheManager(ABC):
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
     def batch_block_count(self, request_id: str, num_tokens: int) -> int | None:
-        """Return an exact demand without mutating request state, or opt out."""
+        """Return exact demand without mutation; zero must be a no-op."""
         return None
 
     def allocate_new_blocks(
@@ -1845,7 +1845,10 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         # Interior positions are null pages; only the new tail needs storage.
         current = len(self.req_to_blocks.get(request_id, ()))
-        return int(cdiv(num_tokens, self.block_size) > current)
+        if cdiv(num_tokens, self.block_size) > current:
+            return 1
+        # Even a zero-page first allocation registers the request in align mode.
+        return 0 if request_id in self._allocated_block_reqs else None
 
     def allocate_from_pool(
         self,
