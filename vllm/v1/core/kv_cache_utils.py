@@ -2249,7 +2249,54 @@ def _ensure_min_page_size(
     return scaled, common_page
 
 
+def per_layer_cache_enabled(config: VllmConfig) -> bool:
+    options = getattr(config, "additional_config", None)
+    return isinstance(options, dict) and options.get("hybrid_per_layer") is True
+
+
 def get_kv_cache_groups(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> list[KVCacheGroupSpec]:
+    """Keep native page normalization even when each layer owns a page table."""
+    if not per_layer_cache_enabled(vllm_config):
+        return _get_native_kv_cache_groups(vllm_config, kv_cache_spec)
+
+    if (
+        vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        or vllm_config.parallel_config.world_size != 1
+        or not vllm_config.model_config.enforce_eager
+        or vllm_config.speculative_config is not None
+        or vllm_config.kv_transfer_config is not None
+    ):
+        raise ValueError(
+            "hybrid_per_layer requires single-device eager hybrid caching "
+            "without speculative decoding or KV transfer"
+        )
+    if {type(spec) for spec in kv_cache_spec.values()} != {
+        FullAttentionSpec,
+        MambaSpec,
+    } or any(
+        isinstance(spec, MambaSpec) and spec.mamba_cache_mode != "align"
+        for spec in kv_cache_spec.values()
+    ):
+        raise ValueError("hybrid_per_layer requires FullAttention and aligned Mamba")
+
+    groups = _get_native_kv_cache_groups(vllm_config, kv_cache_spec)
+    # Native groups bucket layers by type. Restore model registration order.
+    by_layer = {
+        name: replace(
+            group, layer_names=[name], kv_cache_spec=_get_per_layer_spec(group, name)
+        )
+        for group in groups
+        for name in group.layer_names
+    }
+    if len({g.kv_cache_spec.page_size_bytes for g in by_layer.values()}) != 1:
+        raise ValueError("hybrid_per_layer requires equal normalized page sizes")
+    return [by_layer[name] for name in kv_cache_spec]
+
+
+def _get_native_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:

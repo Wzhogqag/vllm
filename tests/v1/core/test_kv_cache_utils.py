@@ -92,6 +92,63 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.fixture
+def layer_config():
+    cache = CacheConfig()
+    cache.kv_cache_layout = "LBNHC"
+    return SimpleNamespace(
+        additional_config={"hybrid_per_layer": True},
+        cache_config=cache,
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(world_size=1),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        model_config=SimpleNamespace(enforce_eager=True),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+
+
+def test_per_layer_preserves_normalized_pages_and_capacity(layer_config):
+    full = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    linear = MambaSpec(
+        block_size=4,
+        shapes=((16, 3), (1, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+    )
+    specs = {
+        f"model.layers.{i}.attn": full if i % 4 == 3 else linear for i in range(64)
+    }
+    groups = get_kv_cache_groups(layer_config, specs)
+    assert [g.layer_names for g in groups] == [[name] for name in specs]
+    budget = 64 * full.page_size_bytes
+    pool = kv_cache_utils.get_kv_cache_config_from_groups(layer_config, groups, budget)
+    layer_config.additional_config.clear()
+    native = get_kv_cache_groups(layer_config, specs)
+    assert len(native) == 4
+    expected = {
+        name: kv_cache_utils._get_per_layer_spec(g, name)
+        for g in native
+        for name in g.layer_names
+    }
+    assert [g.kv_cache_spec for g in groups] == [expected[name] for name in specs]
+    baseline = kv_cache_utils.get_kv_cache_config_from_groups(
+        layer_config, native, budget
+    )
+    assert pool.num_blocks == 16 * baseline.num_blocks
+    assert pool.kv_cache_tensors[0].size == baseline.kv_cache_tensors[0].size == budget
+
+
+def test_per_layer_rejects_unsupported_layouts(layer_config):
+    with pytest.raises(ValueError, match="aligned Mamba"):
+        get_kv_cache_groups(layer_config, {})
+    layer_config.parallel_config.world_size = 2
+    with pytest.raises(ValueError, match="single-device"):
+        get_kv_cache_groups(layer_config, {})
+
+
 @pytest.mark.parametrize("gpu_block_size", [32, 64])
 @pytest.mark.parametrize("shared_host_pool", [False, True])
 def test_hisparse_hma_uses_resolved_gpu_block_size(
