@@ -300,6 +300,35 @@ class KVCacheCoordinator(ABC):
         Returns:
             The new allocated blocks.
         """
+        if (
+            self.kv_cache_config.hybrid_per_layer
+            and num_tokens == num_tokens_main_model
+        ):
+            counts = []
+            for manager in self.single_type_managers:
+                count = manager.batch_block_count(request_id, num_tokens)
+                if count is None:
+                    break
+                counts.append(count)
+            else:
+                # Reserve only after all groups agree. CoW and checkpoints use
+                # the normal path below, without consuming any extra pages.
+                total = sum(counts)
+                pages = self.block_pool.get_new_blocks(total) if total else []
+                result = []
+                offset = 0
+                for manager, count in zip(self.single_type_managers, counts):
+                    result.append(
+                        manager.allocate_from_pool(
+                            request_id,
+                            num_tokens,
+                            num_tokens_main_model,
+                            reserved=pages[offset : offset + count],
+                        )
+                    )
+                    offset += count
+                return tuple(result)
+
         return tuple(
             manager.allocate_new_blocks(
                 request_id,

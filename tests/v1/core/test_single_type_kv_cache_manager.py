@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -24,12 +27,97 @@ from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
     CircularBufferSpec,
     FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
     MambaSpec,
     RSWASpec,
     SlidingWindowSpec,
 )
+from vllm.v1.request import Request
 
 pytestmark = pytest.mark.cpu_test
+
+
+def _layer_manager(batched):
+    full = FullAttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    linear = MambaSpec(
+        block_size=4,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        page_size_padded=full.page_size_bytes,
+        mamba_cache_mode="align",
+    )
+    config = KVCacheConfig(
+        num_blocks=129,
+        kv_cache_tensors=[],
+        hybrid_per_layer=batched,
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"layer{i}"], full if i % 4 == 3 else linear)
+            for i in range(8)
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    return KVCacheManager(
+        config, max_model_len=64, scheduler_block_size=4, hash_block_size=4
+    )
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_per_layer_joint_prefix_hit_after_release(batched):
+    manager = _layer_manager(batched)
+
+    def request(name):
+        req = Request(name, list(range(9)), SamplingParams(max_tokens=2), None)
+        req.block_hashes = [BlockHash(bytes([i]) * 32) for i in (1, 2)]
+        return req
+
+    first = request("first")
+    assert manager.allocate_slots(first, 8) is not None
+    manager.free(first)
+    manager.new_step_starts()
+    second = request("second")
+    blocks, hit, _ = manager.get_computed_blocks(second)
+    assert hit == 8
+    assert (
+        manager.allocate_slots(
+            second, 1, num_new_computed_tokens=hit, new_computed_blocks=blocks
+        )
+        is not None
+    )
+    manager.free(second)
+    assert manager.block_pool.get_num_free_blocks() == 128
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_per_layer_batch_matches_native_allocation(checkpoint):
+    native, batched = (
+        _layer_manager(False).coordinator,
+        _layer_manager(True).coordinator,
+    )
+    if checkpoint:
+        for coordinator in (native, batched):
+            coordinator.single_type_managers[4]._checkpoints["r"] = (4, 0)
+    pool = batched.block_pool
+    with patch.object(pool, "get_new_blocks", wraps=pool.get_new_blocks) as get:
+        for tokens in (8, 8, 9, 16):
+            get.reset_mock()
+            expected = native.allocate_new_blocks("r", tokens, tokens)
+            actual = batched.allocate_new_blocks("r", tokens, tokens)
+            assert [[b.block_id for b in g] for g in actual] == [
+                [b.block_id for b in g] for g in expected
+            ]
+            assert pool.get_num_free_blocks() == native.block_pool.get_num_free_blocks()
+            if not checkpoint:
+                assert get.call_count == int(any(actual))
+            elif tokens == 8 and any(actual):
+                assert get.call_count == 8
+    for coordinator in (native, batched):
+        coordinator.free("r")
+    assert [b.block_id for b in pool.get_new_blocks(128)] == [
+        b.block_id for b in native.block_pool.get_new_blocks(128)
+    ]
 
 
 def test_external_computed_blocks_do_not_corrupt_free_pool():

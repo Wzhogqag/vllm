@@ -138,6 +138,8 @@ def test_per_layer_preserves_normalized_pages_and_capacity(layer_config):
         layer_config, native, budget
     )
     assert pool.num_blocks == 16 * baseline.num_blocks
+    assert generate_scheduler_kv_cache_config([pool]).hybrid_per_layer
+    assert not baseline.hybrid_per_layer
     assert pool.kv_cache_tensors[0].size == baseline.kv_cache_tensors[0].size == budget
 
 

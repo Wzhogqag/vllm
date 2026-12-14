@@ -361,6 +361,10 @@ class SingleTypeKVCacheManager(ABC):
         if self._record_new_block_ids:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
+    def batch_block_count(self, request_id: str, num_tokens: int) -> int | None:
+        """Return an exact demand without mutating request state, or opt out."""
+        return None
+
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
     ) -> list[KVCacheBlock]:
@@ -378,6 +382,17 @@ class SingleTypeKVCacheManager(ABC):
         Returns:
             The new allocated blocks.
         """
+        return self.allocate_from_pool(request_id, num_tokens, num_tokens_main_model)
+
+    def allocate_from_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        *,
+        reserved: list[KVCacheBlock] | None = None,
+    ) -> list[KVCacheBlock]:
+        """Use already reserved pages when the coordinator batched this step."""
         cow_blocks: list[KVCacheBlock] = []
         if request_id in self._partial_hit_reqs:
             # Partial hit: redirect the shared tail to a private CoW block.
@@ -396,7 +411,12 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = (
+                reserved
+                if reserved is not None
+                else self.block_pool.get_new_blocks(num_new_blocks)
+            )
+            assert len(new_blocks) == num_new_blocks
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -736,6 +756,15 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+
+    def batch_block_count(self, request_id: str, num_tokens: int) -> int | None:
+        if (
+            type(self) is not FullAttentionManager
+            or request_id in self._partial_hit_reqs
+        ):
+            return None
+        current = len(self.req_to_blocks.get(request_id, ()))
+        return max(0, cdiv(num_tokens, self.block_size) - current)
 
     @classmethod
     def find_longest_cache_hit(
@@ -1806,8 +1835,25 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             return num_new_blocks + num_evictable_computed_blocks
 
-    def allocate_new_blocks(
-        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    def batch_block_count(self, request_id: str, num_tokens: int) -> int | None:
+        if (
+            self.mamba_cache_mode != "align"
+            or self.num_speculative_blocks
+            or request_id in self._partial_hit_reqs
+            or request_id in self._checkpoints
+        ):
+            return None
+        # Interior positions are null pages; only the new tail needs storage.
+        current = len(self.req_to_blocks.get(request_id, ()))
+        return int(cdiv(num_tokens, self.block_size) > current)
+
+    def allocate_from_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        *,
+        reserved: list[KVCacheBlock] | None = None,
     ) -> list[KVCacheBlock]:
         assert isinstance(self.kv_cache_spec, MambaSpec)
         if self.mamba_cache_mode != "align":
@@ -1815,7 +1861,7 @@ class MambaManager(SingleTypeKVCacheManager):
             # speculative decoding (MTP/EAGLE) with linear attention.
             if self.num_speculative_blocks > 0:
                 num_tokens += self.block_size * self.num_speculative_blocks
-            return super().allocate_new_blocks(
+            return super().allocate_from_pool(
                 request_id, num_tokens, num_tokens_main_model
             )
         else:
@@ -1886,7 +1932,12 @@ class MambaManager(SingleTypeKVCacheManager):
                 if not blocks_allocated or checkpoint_block:
                     max_new_blocks += self.num_speculative_blocks
                 assert num_new_blocks <= max_new_blocks
-                new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+                new_blocks = (
+                    reserved
+                    if reserved is not None
+                    else self.block_pool.get_new_blocks(num_new_blocks)
+                )
+                assert len(new_blocks) == num_new_blocks
                 returned_blocks = req_blocks[prev_block_len:]
                 if partial_hit is not None:
                     block_idx, source_block = partial_hit
