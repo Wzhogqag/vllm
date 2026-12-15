@@ -1802,6 +1802,8 @@ def get_kv_cache_config_from_groups(
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
         hybrid_per_layer=per_layer_cache_enabled(vllm_config),
+        observe_checkpoints=per_layer_cache_enabled(vllm_config)
+        and vllm_config.additional_config.get("observe_checkpoints") is True,
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),

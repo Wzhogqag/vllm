@@ -1442,6 +1442,7 @@ class KVCacheConfig:
     """Whether local TP ranks share one physical HiSparse host pool."""
 
     hybrid_per_layer: bool = False
+    observe_checkpoints: bool = False
     """Each hybrid layer has its own block table in the shared device pool."""
 
     @cached_property

@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import (
     RSWASpec,
     SlidingWindowSpec,
 )
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
 
@@ -53,6 +53,7 @@ def _layer_manager(batched):
         num_blocks=129,
         kv_cache_tensors=[],
         hybrid_per_layer=batched,
+        observe_checkpoints=batched,
         kv_cache_groups=[
             KVCacheGroupSpec([f"layer{i}"], full if i % 4 == 3 else linear)
             for i in range(8)
@@ -62,6 +63,92 @@ def _layer_manager(batched):
     return KVCacheManager(
         config, max_model_len=64, scheduler_block_size=4, hash_block_size=4
     )
+
+
+def _turn(manager, name, session, hashes, status=RequestStatus.FINISHED_STOPPED):
+    manager.new_step_starts()
+    n = 4 * len(hashes)
+    req = Request(
+        name, list(range(n + 1)), SamplingParams(max_tokens=2), None, session_id=session
+    )
+    req.block_hashes = [BlockHash(bytes([i]) * 32) for i in hashes]
+    blocks, hit, _ = manager.get_computed_blocks(req)
+    count = max(1, n - hit)
+    assert (
+        manager.allocate_slots(
+            req, count, num_new_computed_tokens=hit, new_computed_blocks=blocks
+        )
+        is not None
+    )
+    req.num_computed_tokens = hit + count
+    req.status = status
+    manager.free(req)
+    return hit
+
+
+def test_per_layer_session_observer():
+    manager = _layer_manager(True)
+    index = manager.checkpoint_observer
+    assert _turn(manager, "a", "A", [1]) == 0
+    assert _turn(manager, "b", "B", [1]) == 4
+    a, b = index.snapshot()
+    assert a.pages == b.pages and index.preview() is None
+    assert _turn(manager, "a2", "A", [1, 2]) == 4
+    assert _turn(manager, "b2", "B", [1, 3]) == 4
+    assert {(p.session, p.tokens) for p in index.snapshot()} == {
+        ("A", 4),
+        ("B", 4),
+        ("A", 8),
+        ("B", 8),
+    }
+    point, pages = index.preview()
+    assert point.session == "A" and not pages & b.pages
+    manager.evict_blocks({point.linear[0]})
+    assert [(p.session, p.tokens) for p in index.snapshot() if p.tokens == 8] == [
+        ("B", 8)
+    ]
+    manager.evict_blocks({a.full[0][0]})
+    assert index.snapshot() == []
+
+
+def test_per_layer_cow_and_non_aligned_tail():
+    manager = _layer_manager(True)
+    index = manager.checkpoint_observer
+    req = Request(
+        "tail", list(range(5)), SamplingParams(max_tokens=2), None, session_id="A"
+    )
+    req.block_hashes = [BlockHash(b"x" * 32)]
+    assert manager.allocate_slots(req, 5) is not None
+    req.num_computed_tokens = 5
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.free(req)
+    assert not index.snapshot()
+    _turn(manager, "next", "A", [1])
+    pool = manager.block_pool
+    old = pool.blocks[index.snapshot()[0].linear[0]]
+    (new,) = pool.get_new_blocks(1)
+    pool.move_block_hashes(old, new)
+    assert index.snapshot()[0].linear[0] == new.block_id
+    assert new.block_id not in index.preview()[1]
+    pool.free_blocks([new])
+    assert new.block_id in index.preview()[1]
+
+
+def test_per_layer_session_lifecycle():
+    manager = _layer_manager(True)
+    index = manager.checkpoint_observer
+    _turn(manager, "none", None, [1])
+    _turn(manager, "cancel", "A", [2], RequestStatus.FINISHED_ABORTED)
+    assert not index.snapshot()
+    _turn(manager, "ok", "A", [3])
+    assert len(index.snapshot()) == 1
+    pool = manager.block_pool
+    pages = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert not index.snapshot()
+    pool.free_blocks(pages)
+    _turn(manager, "new", "A", [4])
+    assert index.snapshot() and manager.reset_prefix_cache()
+    assert not index.snapshot()
 
 
 @pytest.mark.parametrize("batched", [False, True])

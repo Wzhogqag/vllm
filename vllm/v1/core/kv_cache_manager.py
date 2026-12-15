@@ -204,6 +204,17 @@ class KVCacheManager:
             if manager.retains_longer_hit
         )
         self.kv_cache_config = kv_cache_config
+        self.checkpoint_observer = None
+        if (
+            enable_caching
+            and kv_cache_config.hybrid_per_layer
+            and kv_cache_config.observe_checkpoints
+        ):
+            from vllm.v1.core.checkpoint_observer import CheckpointObserver
+
+            self.checkpoint_observer = CheckpointObserver(
+                kv_cache_config, self.block_pool, hash_block_size
+            )
 
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
@@ -608,6 +619,8 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        if self.checkpoint_observer is not None and request.session_id:
+            self.checkpoint_observer.observe(request)
         self.coordinator.free(request.request_id)
 
     def remove_skipped_blocks(
@@ -661,6 +674,8 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        if self.checkpoint_observer is not None:
+            self.checkpoint_observer.sessions.clear()
         if self.log_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True
