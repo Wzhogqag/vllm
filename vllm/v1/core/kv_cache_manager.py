@@ -675,7 +675,7 @@ class KVCacheManager:
         if not self.coordinator.reset_prefix_cache():
             return False
         if self.checkpoint_observer is not None:
-            self.checkpoint_observer.sessions.clear()
+            self.checkpoint_observer.reset()
         if self.log_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True

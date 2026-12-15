@@ -38,7 +38,7 @@ from vllm.v1.request import Request, RequestStatus
 pytestmark = pytest.mark.cpu_test
 
 
-def _layer_manager(batched):
+def _layer_manager(batched, order=None):
     full = FullAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
@@ -55,8 +55,8 @@ def _layer_manager(batched):
         hybrid_per_layer=batched,
         observe_checkpoints=batched,
         kv_cache_groups=[
-            KVCacheGroupSpec([f"layer{i}"], full if i % 4 == 3 else linear)
-            for i in range(8)
+            KVCacheGroupSpec([f"model.layers.{i}"], full if i % 4 == 3 else linear)
+            for i in (range(8) if order is None else order)
         ],
         prefix_cache_retention_interval=0,
     )
@@ -92,7 +92,8 @@ def test_per_layer_session_observer():
     assert _turn(manager, "a", "A", [1]) == 0
     assert _turn(manager, "b", "B", [1]) == 4
     a, b = index.snapshot()
-    assert a.pages == b.pages and index.preview() is None
+    assert a.linear == b.linear and a.recoverable
+    assert index.preview(128).blocked == "shared or unknown owner"
     assert _turn(manager, "a2", "A", [1, 2]) == 4
     assert _turn(manager, "b2", "B", [1, 3]) == 4
     assert {(p.session, p.tokens) for p in index.snapshot()} == {
@@ -101,14 +102,94 @@ def test_per_layer_session_observer():
         ("A", 8),
         ("B", 8),
     }
-    point, pages = index.preview()
-    assert point.session == "A" and not pages & b.pages
+    point = next(p for p in index.snapshot() if p.session == "A" and p.tokens == 8)
     manager.evict_blocks({point.linear[0]})
-    assert [(p.session, p.tokens) for p in index.snapshot() if p.tokens == 8] == [
-        ("B", 8)
-    ]
-    manager.evict_blocks({a.full[0][0]})
-    assert index.snapshot() == []
+    assert [
+        (p.session, p.tokens)
+        for p in index.snapshot()
+        if p.tokens == 8 and p.recoverable
+    ] == [("B", 8)]
+    manager.evict_blocks(
+        {manager.block_pool.get_cached_block(a.prefix, [3])[0].block_id}
+    )
+    assert len(index.snapshot()) == 4
+    assert not any(p.full_covered for p in index.snapshot())
+
+
+def _queue_first(manager, *pages):
+    pool = manager.block_pool
+    queue = pool.free_block_queue.get_all_free_blocks()
+    pool.touch(queue)
+    pool.free_blocks(
+        [pool.blocks[i] for i in pages] + [b for b in queue if b.block_id not in pages]
+    )
+    # Unhashed pages may be prepended on free. Consume only that blank prefix.
+    queue = pool.free_block_queue.get_all_free_blocks()
+    blanks = next(i for i, b in enumerate(queue) if b.block_hash is not None)
+    if blanks:
+        pool.get_new_blocks(blanks)
+
+
+def test_per_layer_preview_native_order_and_read_only():
+    manager = _layer_manager(True, [7, 3, 6, 5, 4, 2, 1, 0])
+    index = manager.checkpoint_observer
+    pool = manager.block_pool
+    _turn(manager, "a", "A", [1, 2])
+    _turn(manager, "b", "B", [3])
+    _turn(manager, "b2", "B", [3, 4])
+    assert index.preview(1).blank == 1
+    first = index.snapshot()[0]
+    _queue_first(manager, first.linear[0])
+
+    def signature():
+        return (
+            [b.block_id for b in pool.free_block_queue.get_all_free_blocks()],
+            [(b.ref_cnt, b.block_hash) for b in pool.blocks],
+            index.snapshot(),
+        )
+
+    before = signature()
+    plan = index.preview(4)
+    assert signature() == before
+    assert [a.layer for a in plan.actions] == [0, 1, 2, 3]
+    assert all(a.session == "A" for a in plan.actions)
+    assert plan.actions[0].pages == (first.linear[-1],)
+    assert len(plan.actions[-1].pages) == 2
+    assert plan.planned == 5 and plan.surplus == 1 and not plan.shortfall
+
+
+def test_per_layer_preview_history_then_last():
+    manager = _layer_manager(True)
+    index = manager.checkpoint_observer
+    _turn(manager, "a", "A", [1])
+    _turn(manager, "a2", "A", [1, 2])
+    assert _turn(manager, "again", "A", [1, 2]) == 8
+    old, latest = index.snapshot()
+    _queue_first(manager, old.linear[0])
+    plan = index.preview(7)
+    assert [a.kind for a in plan.actions] == ["checkpoint", "layer"]
+    assert plan.actions[0].pages == old.linear
+    assert plan.actions[1].pages == (latest.linear[0],)
+
+
+def test_per_layer_preview_cold_fork_and_missing_full():
+    manager = _layer_manager(True)
+    index = manager.checkpoint_observer
+    _turn(manager, "cold", "A", [1, 2])
+    _turn(manager, "hot", "A", [1, 3])
+    cold, hot = index.snapshot()
+    page = manager.block_pool.get_cached_block(cold.prefix, [3])[0].block_id
+    _queue_first(manager, page, hot.linear[-1])
+    (action,) = index.preview(1).actions
+    assert action.kind == "full" and action.pages == (page,)
+    plan = index.preview(2)
+    assert [a.kind for a in plan.actions] == ["full", "layer"]
+    assert plan.actions[-1].pages == (hot.linear[0],)
+    manager.evict_blocks({page})
+    cold, hot = index.snapshot()
+    assert cold.state_complete and not cold.recoverable and hot.recoverable
+    _queue_first(manager, hot.linear[-1])
+    assert index.preview(1).actions[0].pages == (hot.linear[0],)
 
 
 def test_per_layer_cow_and_non_aligned_tail():
@@ -129,9 +210,32 @@ def test_per_layer_cow_and_non_aligned_tail():
     (new,) = pool.get_new_blocks(1)
     pool.move_block_hashes(old, new)
     assert index.snapshot()[0].linear[0] == new.block_id
-    assert new.block_id not in index.preview()[1]
+    assert index.preview(128).blocked == "shared or unknown owner"
+    _queue_first(manager, index.snapshot()[0].linear[1])
+    assert index.preview(128).blocked == "active or unavailable page"
     pool.free_blocks([new])
-    assert new.block_id in index.preview()[1]
+    assert new.block_id in index.preview(128).actions[0].pages
+
+
+def test_per_layer_preview_ambiguous_hash_and_partial_state():
+    manager = _layer_manager(True)
+    index = manager.checkpoint_observer
+    pool = manager.block_pool
+    _turn(manager, "a", "A", [1])
+    (point,) = index.snapshot()
+    first, second = point.linear[:2]
+    (duplicate,) = pool.get_new_blocks(1)
+    pool._insert_block_hash(pool.blocks[first].block_hash, duplicate, num_tokens=4)
+    pool.free_blocks([duplicate])
+    _queue_first(manager, first)
+    assert index.preview(1).blocked == "ambiguous hash"
+    manager.evict_blocks({duplicate.block_id, second})
+    assert index.preview(1).blocked == "partial linear state"
+
+
+def test_per_layer_preview_invalid_order():
+    manager = _layer_manager(True, [0, 1, 2, 3, 4, 5, 6, 8])
+    assert manager.checkpoint_observer.preview(1).blocked == "unsupported layer order"
 
 
 def test_per_layer_session_lifecycle():
