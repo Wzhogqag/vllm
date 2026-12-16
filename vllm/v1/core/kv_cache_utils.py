@@ -2259,6 +2259,8 @@ def per_layer_cache_enabled(config: VllmConfig) -> bool:
     enabled = options.get("hybrid_per_layer") is True
     if options.get("layer_ordered_release") is True and not enabled:
         raise ValueError("layer_ordered_release requires hybrid_per_layer")
+    if options.get("hybrid_layer_restore") is True and not enabled:
+        raise ValueError("hybrid_layer_restore requires hybrid_per_layer")
     return enabled
 
 
@@ -2270,16 +2272,39 @@ def get_kv_cache_groups(
     if not per_layer_cache_enabled(vllm_config):
         return _get_native_kv_cache_groups(vllm_config, kv_cache_spec)
 
+    restore = vllm_config.additional_config.get("hybrid_layer_restore") is True
+    if restore:
+        transfer = vllm_config.kv_transfer_config
+        scheduler = vllm_config.scheduler_config
+        cache = vllm_config.cache_config
+        events = vllm_config.kv_events_config
+        if (
+            transfer is None
+            or transfer.kv_connector != "SimpleCPUOffloadConnector"
+            or transfer.kv_role != "kv_both"
+            or transfer.kv_connector_extra_config.get("lazy_offload") is not True
+            or transfer.kv_connector_extra_config.get("kv_offload_backend", "cpu")
+            != "cpu"
+            or scheduler.max_num_seqs != 1
+            or scheduler.async_scheduling
+            or not cache.enable_prefix_caching
+            or cache.prefix_cache_retention_interval != 0
+            or (events and events.enable_kv_cache_events)
+        ):
+            raise ValueError(
+                "hybrid_layer_restore requires synchronous single-request APC "
+                "with lazy SimpleCPUOffloadConnector"
+            )
     if (
         vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
         or vllm_config.parallel_config.world_size != 1
         or not vllm_config.model_config.enforce_eager
         or vllm_config.speculative_config is not None
-        or vllm_config.kv_transfer_config is not None
+        or (vllm_config.kv_transfer_config is not None and not restore)
     ):
         raise ValueError(
             "hybrid_per_layer requires single-device eager hybrid caching "
-            "without speculative decoding or KV transfer"
+            "without speculative decoding or unsupported KV transfer"
         )
     if {type(spec) for spec in kv_cache_spec.values()} != {
         FullAttentionSpec,

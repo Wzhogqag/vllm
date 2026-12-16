@@ -27,6 +27,27 @@ from vllm.v1.kv_cache_interface import (
 )
 
 
+def test_layer_restore_connector():
+    from tests.v1.simple_kv_offload.test_scheduler import _layer_restore_fixture
+
+    manager, req, offload, plan = _layer_restore_fixture()
+    connector = SimpleCPUOffloadConnector.__new__(SimpleCPUOffloadConnector)
+    connector.scheduler_manager = offload
+    assert connector.joint_lookup().gpu is manager.block_pool
+    connector.update_state_after_alloc(
+        req, manager.get_blocks(req.request_id), 16, plan
+    )
+    assert connector.load_pending(req.request_id)
+    offload.request_finished(req, [])
+    manager.free(req)
+    assert not connector.load_pending(req.request_id)
+    assert (
+        manager.block_pool.get_num_free_blocks()
+        == offload.cpu_block_pool.get_num_free_blocks()
+        == 128
+    )
+
+
 def _make_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
     fa_layers = ["layer0"]
     spec = FullAttentionSpec(

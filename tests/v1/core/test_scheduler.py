@@ -63,6 +63,69 @@ from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, mock_kv
 pytestmark = pytest.mark.cpu_test
 
 
+@pytest.mark.parametrize("failed", [True, False])
+def test_layer_restore_completion(failed):
+    from tests.v1.simple_kv_offload.test_scheduler import _layer_restore_fixture
+
+    manager, req, offload, _ = _layer_restore_fixture()
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.connector = scheduler.layer_connector = offload
+    scheduler.kv_cache_manager = manager
+    scheduler.failed_recving_kv_req_ids = {req.request_id} if failed else set()
+    scheduler.finished_recving_kv_req_ids = {req.request_id}
+    req.num_computed_tokens = 8 if failed else 16
+    scheduler._update_waiting_for_remote_kv(req)
+    if failed:
+        assert req.num_computed_tokens == 0 and scheduler._retry_gpu is req
+    else:
+        manager.free(req)
+    manager.new_step_starts()
+    assert manager.get_computed_blocks(req)[1] == (4 if failed else 16)
+    assert manager.block_pool.get_num_free_blocks() == 128
+
+
+def test_layer_restore_schedule(monkeypatch):
+    from tests.v1.simple_kv_offload.test_scheduler import _layer_restore_fixture
+    from vllm.distributed.kv_transfer.kv_connector.v1 import (
+        simple_cpu_offload_connector as simple,
+    )
+    from vllm.v1.outputs import KVConnectorOutput
+
+    manager, req, offload, _ = _layer_restore_fixture()
+    manager.free(req)
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        enable_prefix_caching=True,
+        block_size=4,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+    )
+    connector = simple.SimpleCPUOffloadConnector.__new__(
+        simple.SimpleCPUOffloadConnector
+    )
+    connector.scheduler_manager = offload
+    scheduler.connector = scheduler.layer_connector = connector
+    scheduler.layer_lookup = offload.joint_lookup()
+    scheduler.kv_cache_manager = manager
+    scheduler.kv_cache_config = manager.kv_cache_config
+    scheduler.connector_prefix_cache_stats = None
+    monkeypatch.setattr(
+        connector, "get_num_new_matched_tokens", Mock(side_effect=AssertionError)
+    )
+    lookup = Mock(wraps=manager.get_joint_blocks)
+    monkeypatch.setattr(manager, "get_joint_blocks", lookup)
+    scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert first.total_num_scheduled_tokens == 0
+    assert len(first.kv_connector_metadata.load_gpu_blocks) == 2
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_recving={req.request_id})
+    )
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens[req.request_id] == 1
+    assert lookup.call_count == 1
+
+
 def test_make_scheduled_encoder_input_stats_output_embeddings():
     scheduler = create_scheduler()
     mm_features = [

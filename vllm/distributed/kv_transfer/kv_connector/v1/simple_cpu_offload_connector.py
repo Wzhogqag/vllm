@@ -33,7 +33,8 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, LayerRestore
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -250,15 +251,24 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return 0, False
 
+    def joint_lookup(self) -> "JointBlockLookup":
+        assert self.scheduler_manager is not None
+        return self.scheduler_manager.joint_lookup()
+
+    def load_pending(self, req_id: str) -> bool:
+        assert self.scheduler_manager is not None
+        return self.scheduler_manager.load_pending(req_id)
+
     def update_state_after_alloc(
         self,
         request: "Request",
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
+        restore: "LayerRestore | None" = None,
     ) -> None:
         if self.scheduler_manager is not None:
             self.scheduler_manager.update_state_after_alloc(
-                request, blocks, num_external_tokens
+                request, blocks, num_external_tokens, restore
             )
 
     def build_connector_meta(

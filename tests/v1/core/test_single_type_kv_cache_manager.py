@@ -9,6 +9,7 @@ import torch
 
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -38,12 +39,12 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def _layer_manager(batched, ordered=False, order=None):
+def _layer_manager(batched, ordered=False, order=None, size=4):
     full = FullAttentionSpec(
-        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+        block_size=size, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
     linear = MambaSpec(
-        block_size=4,
+        block_size=size,
         shapes=((1, 1),),
         dtypes=(torch.float32,),
         page_size_padded=full.page_size_bytes,
@@ -61,7 +62,7 @@ def _layer_manager(batched, ordered=False, order=None):
         prefix_cache_retention_interval=0,
     )
     return KVCacheManager(
-        config, max_model_len=64, scheduler_block_size=4, hash_block_size=4
+        config, max_model_len=16 * size, scheduler_block_size=size, hash_block_size=size
     )
 
 
@@ -120,6 +121,173 @@ def test_per_layer_retire_linear_without_releasing_full():
     assert [b.block_id for b in queue[-3:]] == [b.block_id for b in old[:0:-1]]
     assert old[0].ref_cnt == 1
     assert all(g.req_to_blocks["r"][1].ref_cnt == 1 for g in groups)
+
+
+def _restore_case(missing, absent=(), duplicate=()):
+    manager = _layer_manager(True, True, [0, 1, 2, 3])
+    req = Request("mix", list(range(17)), SamplingParams(max_tokens=2), None)
+    req.block_hashes = [BlockHash(bytes([i]) * 32) for i in range(4)]
+    cpu = BlockPool(num_gpu_blocks=129, enable_caching=True, hash_block_size=4)
+    for gid in range(4):
+        for col, h in enumerate(req.block_hashes):
+            key = (gid, col)
+            if key in absent:
+                continue
+            for pool in (cpu, manager.block_pool):
+                if key not in duplicate and (pool is cpu) != (key in missing):
+                    continue
+                page = pool.get_new_blocks(1)[0]
+                pool._insert_block_hash(
+                    make_block_hash_with_group_id(h, gid), page, (col + 1) * 4
+                )
+                pool.free_blocks([page])
+    return manager, req, JointBlockLookup(manager.block_pool, cpu)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {(0, 3)},
+        {(3, 1), (3, 2)},
+        {(3, 0), (3, 3), (1, 3)},
+        {(g, c) for g in range(4) for c in range(4)},
+    ],
+)
+def test_per_layer_restore_columns(missing):
+    manager, req, lookup = _restore_case(missing)
+    blocks, local, _, plan = manager.get_joint_blocks(req, lookup)
+    assert local == 0 and plan.tokens == 16
+    assert {(g, c) for g, holes in plan.holes.items() for c in holes} == {
+        (g, c) for g, c in missing if g == 3 or c == 3
+    }
+    assert all(b.pool is lookup.gpu for group in blocks.blocks for b in group)
+    assert (
+        manager.allocate_slots(
+            req,
+            0,
+            new_computed_blocks=blocks,
+            num_external_computed_tokens=16,
+            delay_cache_blocks=True,
+            restore=plan,
+        )
+        is not None
+    )
+    table = manager.get_blocks(req.request_id).blocks
+    for g, pages in enumerate(table):
+        for col, page in enumerate(pages):
+            if g != 3 and col < 3:
+                assert page.is_null
+            else:
+                assert (page.block_hash is None) == ((g, col) in missing)
+                assert page.ref_cnt == 1
+    manager.cache_blocks(req, 16)
+    manager.free(req)
+    manager.new_step_starts()
+    assert manager.get_computed_blocks(req)[1] == 16
+    assert lookup.gpu.get_num_free_blocks() == lookup.cpu.get_num_free_blocks() == 128
+
+
+def test_per_layer_restore_27b_geometry():
+    manager = _layer_manager(True, True, range(64), 784)
+    cpu = BlockPool(num_gpu_blocks=2, enable_caching=True, hash_block_size=784)
+    gpu = manager.block_pool
+    req = Request("single", list(range(3137)), SamplingParams(max_tokens=1), None)
+    req.block_hashes = [BlockHash(bytes([i]) * 32) for i in range(4)]
+    for group in range(64):
+        for col in range(4) if group % 4 == 3 else (3,):
+            pool = gpu if group else cpu
+            page = pool.get_new_blocks(1)[0]
+            pool._insert_block_hash(
+                make_block_hash_with_group_id(req.block_hashes[col], group),
+                page,
+                (col + 1) * 784,
+            )
+            pool.free_blocks([page])
+    assert manager.get_computed_blocks(req)[1] == 0
+    blocks, local, _, plan = manager.get_joint_blocks(req, JointBlockLookup(gpu, cpu))
+    assert local == 0 and plan.tokens == 3136 and plan.holes == {0: {3: cpu.blocks[1]}}
+    assert sum(not p.is_null for pages in blocks.blocks for p in pages) == 111
+    assert (
+        manager.allocate_slots(
+            req,
+            0,
+            new_computed_blocks=blocks,
+            num_external_computed_tokens=3136,
+            delay_cache_blocks=True,
+            restore=plan,
+        )
+        is not None
+    )
+    assert gpu.get_num_free_blocks() == 16
+    manager.cache_blocks(req, 3136)
+    manager.free(req)
+    manager.new_step_starts()
+    assert (
+        manager.get_computed_blocks(req)[1] == 3136 and gpu.get_num_free_blocks() == 128
+    )
+
+
+def test_per_layer_restore_oracle():
+    rng = random.Random(48)
+    coords = [(g, c) for g in range(4) for c in range(4)]
+    for _ in range(80):
+        states = {
+            k: rng.choice(["gpu", "cpu", "both", "gpu", "absent"]) for k in coords
+        }
+        missing, absent, duplicate = (
+            {k for k, v in states.items() if v == s} for s in ("cpu", "absent", "both")
+        )
+        manager, req, lookup = _restore_case(missing, absent, duplicate)
+        _, local, _, plan = manager.get_joint_blocks(req, lookup)
+        for n in range(4, -1, -1):
+            required = {(3, c) for c in range(n)} | (
+                {(g, n - 1) for g in range(3)} if n else set()
+            )
+            if not required & absent:
+                break
+        assert (plan.tokens if plan else local) == 4 * n
+        assert (
+            {(g, c) for g, holes in plan.holes.items() for c in holes}
+            if plan
+            else set()
+        ) == required & missing
+        assert (
+            lookup.gpu.get_num_free_blocks() == lookup.cpu.get_num_free_blocks() == 128
+        )
+
+
+@pytest.mark.parametrize("free", [6, 7])
+def test_per_layer_restore_capacity(free):
+    manager, req, lookup = _restore_case({(3, 1), (0, 3)})
+    held = lookup.gpu.get_new_blocks(128 - free - 16)
+    # Hold blank pages and earlier Linear states outside the matched endpoint.
+    unused = [
+        p
+        for p in lookup.gpu.free_block_queue.get_all_free_blocks()
+        if p.block_hash is None
+        or (
+            int.from_bytes(p.block_hash[-4:], "big") != 3
+            and p.block_hash_num_tokens != 16
+        )
+    ]
+    pinned = unused[: lookup.gpu.get_num_free_blocks() - free]
+    lookup.gpu.touch(pinned)
+    blocks, _, _, plan = manager.get_joint_blocks(req, lookup)
+    assert plan is not None
+    result = manager.allocate_slots(
+        req,
+        0,
+        new_computed_blocks=blocks,
+        num_external_computed_tokens=16,
+        delay_cache_blocks=True,
+        restore=plan,
+    )
+    assert (result is None) == (free == 6)
+    assert lookup.gpu.get_num_free_blocks() == (free if result is None else 0)
+    if result is not None:
+        manager.free(req)
+    lookup.gpu.free_blocks(held + pinned)
+    assert lookup.gpu.get_num_free_blocks() == 128
 
 
 def test_per_layer_duplicate_release_index():

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Integration tests for SimpleCPUOffloadConnector with real models."""
 
+import os
 import time
 
 import pytest
@@ -24,6 +25,139 @@ PERF_MODELS = [
     "meta-llama/Llama-3.1-8B",
     "openai/gpt-oss-20b",
 ]
+
+
+@pytest.mark.skipif(
+    not os.getenv("HYBRID_27B_MODEL"), reason="Needs admitted TP1 and staged 27B model"
+)
+def test_layer_restore_27b(monkeypatch):
+    from vllm.v1.core.kv_cache_utils import get_group_id
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    assert os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "0"
+    restore = os.environ["HYBRID_VERSION"] == "3"
+    transfer = (
+        KVTransferConfig(
+            kv_connector="SimpleCPUOffloadConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lazy_offload": True,
+                "cpu_bytes_to_use": 2 << 30,
+            },
+        )
+        if restore
+        else None
+    )
+    llm = LLM(
+        model=os.environ["HYBRID_27B_MODEL"],
+        dtype="bfloat16",
+        tensor_parallel_size=1,
+        distributed_executor_backend="uni",
+        max_model_len=8704,
+        max_num_seqs=1,
+        max_num_batched_tokens=4096,
+        kv_cache_memory_bytes=2 << 30,
+        enable_prefix_caching=True,
+        mamba_cache_mode="align",
+        prefix_cache_retention_interval=0,
+        enforce_eager=True,
+        attention_backend="FLASH_ATTN",
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        generation_config="vllm",
+        seed=1234,
+        async_scheduling=False,
+        disable_hybrid_kv_cache_manager=False,
+        kv_transfer_config=transfer,
+        additional_config={
+            "hybrid_per_layer": True,
+            "layer_ordered_release": True,
+            "hybrid_layer_restore": restore,
+            "gdn_prefill_backend": "triton",
+        },
+    )
+    core = llm.llm_engine.engine_core.engine_core
+    try:
+        scheduler = core.scheduler
+        manager = scheduler.kv_cache_manager
+        pool = manager.block_pool
+        groups = manager.kv_cache_config.kv_cache_groups
+        assert len(groups) == 64 and set(manager.coordinator.group_block_sizes) == {784}
+        initial = pool.get_num_free_blocks()
+        params = SamplingParams(
+            temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
+        )
+        prompt = list(range(1000, 4137))
+
+        def run(tokens):
+            result = llm.generate(
+                [TokensPrompt(prompt_token_ids=tokens)], params, use_tqdm=False
+            )[0]
+            return result.outputs[0].token_ids
+
+        reference = run(prompt)
+        assert run(prompt) == reference
+        print("greedy", reference)
+        if not restore:
+            return
+        offload = scheduler.layer_connector.scheduler_manager
+        cpu = offload.cpu_block_pool
+        keys = [
+            p.block_hash
+            for p in pool.blocks
+            if p.block_hash is not None
+            and (
+                p.block_hash_num_tokens == 3136
+                or (
+                    p.block_hash_num_tokens < 3136
+                    and not isinstance(
+                        groups[get_group_id(p.block_hash)].kv_cache_spec, MambaSpec
+                    )
+                )
+            )
+        ]
+        assert len(keys) == 112
+        linear = [
+            k
+            for k in keys
+            if isinstance(groups[get_group_id(k)].kv_cache_spec, MambaSpec)
+        ]
+        full = [k for k in keys if k not in linear]
+        assert len(linear) == 48
+        gpu_get = pool.cached_block_hash_to_block.get_one_block
+        cpu_get = cpu.cached_block_hash_to_block.get_one_block
+        print("natural lazy coverage", sum(cpu_get(k) is not None for k in keys))
+        # Widen only the test scan window to seed controlled cases via real DMA.
+        offload._cursor = None
+        offload._target_free = len(pool.blocks)
+        run([48, 49, 50])
+        offload._target_free = 0
+        for _ in range(1000):
+            if not offload.has_pending_stores():
+                break
+            llm.llm_engine.step()
+        assert not offload.has_pending_stores() and all(cpu_get(k) for k in keys)
+        loads = []
+        original = offload.build_connector_meta
+
+        def record(output):
+            meta = original(output)
+            loads.extend(meta.load_gpu_blocks)
+            return meta
+
+        monkeypatch.setattr(offload, "build_connector_meta", record)
+        for missing in ([linear[0]], [linear[1], full[1], full[3]], keys):
+            loads.clear()
+            pool.evict_blocks({gpu_get(k).block_id for k in missing})
+            assert run(prompt) == reference
+            assert len(loads) == len(missing) and all(gpu_get(k) for k in keys)
+            assert pool.get_num_free_blocks() == initial
+            loads.clear()
+            assert run(prompt) == reference and not loads
+        pool.evict_blocks({gpu_get(linear[0]).block_id})
+        cpu.evict_blocks({cpu_get(linear[0]).block_id})
+        assert run(prompt) == reference and not loads
+    finally:
+        core.shutdown()
 
 
 def _make_llm(model: str, lazy: bool, cpu_bytes_to_use: int) -> LLM:

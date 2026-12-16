@@ -360,6 +360,34 @@ def test_register_shared_kv_cache_storage(monkeypatch, layout: KVCacheLayout):
     }
 
 
+def test_layer_restore_mamba_storage(monkeypatch):
+    raw = torch.arange(64, dtype=torch.int8, device="cuda").view(4, 16)
+    config = MagicMock(
+        num_blocks=4,
+        hybrid_per_layer=True,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=64, layers=["mamba", "full"], block_stride=16, layer_stride=0
+            )
+        ],
+    )
+    worker = SimpleCPUOffloadWorker(
+        vllm_config=None, kv_cache_config=config, cpu_capacity_bytes=64
+    )
+    worker._backend = MagicMock()
+    monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
+    with pytest.raises(ValueError, match="Invalid Mamba"):
+        worker.register_kv_caches({"mamba": [raw[:, :4], raw.clone()[:, 4:]]})
+    worker.register_kv_caches({"mamba": [raw[:, :4], raw[:, 4:]], "full": raw})
+    assert worker.num_cpu_blocks == 4 and len(worker.gpu_kv_caches) == 1
+    region = next(iter(worker.gpu_kv_caches.values()))
+    before = raw.clone()
+    host = region[1].cpu()
+    raw[1].zero_()
+    region[1].copy_(host)
+    assert torch.equal(before, raw)
+
+
 def test_register_kv_cache_storage_with_trailing_padding(monkeypatch):
     num_blocks = 4
     block_bytes = 32

@@ -147,6 +147,26 @@ def test_per_layer_preserves_normalized_pages_and_capacity(layer_config, ordered
     assert pool.kv_cache_tensors[0].size == baseline.kv_cache_tensors[0].size == budget
 
 
+def test_per_layer_restore_config(layer_config):
+    layer_config.additional_config["hybrid_layer_restore"] = True
+    layer_config.kv_events_config = None
+    layer_config.scheduler_config.max_num_seqs = 1
+    layer_config.scheduler_config.async_scheduling = False
+    layer_config.cache_config.enable_prefix_caching = True
+    with pytest.raises(ValueError, match="SimpleCPU"):
+        get_kv_cache_groups(layer_config, {})
+    layer_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"lazy_offload": True},
+    )
+    with pytest.raises(ValueError, match="aligned Mamba"):
+        get_kv_cache_groups(layer_config, {})
+    layer_config.scheduler_config.async_scheduling = True
+    with pytest.raises(ValueError, match="synchronous"):
+        get_kv_cache_groups(layer_config, {})
+
+
 def test_per_layer_rejects_unsupported_layouts(layer_config):
     with pytest.raises(ValueError, match="aligned Mamba"):
         get_kv_cache_groups(layer_config, {})

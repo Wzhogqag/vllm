@@ -11,10 +11,15 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
+    JointBlockLookup,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -29,6 +34,13 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class LayerRestore:
+    tokens: int
+    # Group -> absolute logical column -> CPU source. Never sent to the worker.
+    holes: dict[int, dict[int, KVCacheBlock]]
 
 
 @dataclass
@@ -320,6 +332,38 @@ class KVCacheManager:
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary
 
+    def get_joint_blocks(
+        self, request: Request, lookup: JointBlockLookup
+    ) -> tuple[KVCacheBlocks, int, int, LayerRestore | None]:
+        if not self.prefix_cache_lookup_enabled(request):
+            return self.empty_kv_cache_blocks, 0, 0, None
+        assert isinstance(self.coordinator, HybridKVCacheCoordinator)
+        groups, end, extra = self.coordinator.find_longest_cache_hit(
+            request.block_hashes, request.num_tokens - 1, lookup
+        )
+        holes: dict[int, dict[int, KVCacheBlock]] = {}
+        for gid, pages in enumerate(groups):
+            if not pages:
+                continue
+            linear = isinstance(
+                self.coordinator.single_type_managers[gid], MambaManager
+            )
+            for col in range(len(pages) - 1 if linear else 0, len(pages)):
+                page = pages[col]
+                if page.block_hash_num_tokens != (col + 1) * lookup.hash_block_size:
+                    return self.empty_kv_cache_blocks, 0, 0, None
+                if page.pool is lookup.cpu:
+                    holes.setdefault(gid, {})[col] = page
+            if gid in holes:
+                pages[:] = [] if linear else [b for b in pages if b.pool is lookup.gpu]
+        plan = LayerRestore(end, holes) if holes else None
+        return (
+            self.create_kv_cache_blocks(groups),
+            end if not holes else 0,
+            end + extra if extra else 0,
+            plan,
+        )
+
     def get_computed_blocks_for_connector(
         self, request: Request
     ) -> tuple[KVCacheBlocks, int, int, bool]:
@@ -380,6 +424,7 @@ class KVCacheManager:
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
+        restore: LayerRestore | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -505,6 +550,22 @@ class KVCacheManager:
         ):
             watermark_blocks = self.watermark_blocks
 
+        if restore is not None:
+            assert (
+                delay_cache_blocks
+                and not num_new_tokens
+                and not num_local_computed_tokens
+            )
+            assert (
+                restore.tokens == num_external_computed_tokens
+                and new_computed_blocks is not None
+            )
+            for gid, holes in restore.holes.items():
+                for col, src in holes.items():
+                    if src.block_hash != make_block_hash_with_group_id(
+                        request.block_hashes[col], gid
+                    ):
+                        return None
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
@@ -520,6 +581,13 @@ class KVCacheManager:
                 apply_admission_cap=True,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
+            if restore and full_num_tokens > restore.tokens:
+                # align mode budgets one running state. Its restored input
+                # checkpoint must coexist with that state on the next step.
+                required_blocks += sum(
+                    isinstance(self.coordinator.single_type_managers[g], MambaManager)
+                    for g in restore.holes
+                )
             if required_blocks > self.block_pool.get_num_free_blocks():
                 return None
 
@@ -574,6 +642,11 @@ class KVCacheManager:
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_external_computed_tokens=num_external_computed_tokens,
             )
+
+        if restore:
+            for gid, holes in restore.holes.items():
+                manager = self.coordinator.single_type_managers[gid]
+                manager.restore_columns(request.request_id, set(holes), restore.tokens)
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,

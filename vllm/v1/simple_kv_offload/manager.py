@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import (
+    JointBlockLookup,
     KVCacheCoordinator,
     get_kv_cache_coordinator,
 )
@@ -50,7 +51,7 @@ from vllm.v1.simple_kv_offload.metadata import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, LayerRestore
     from vllm.v1.core.kv_cache_utils import BlockHashList, KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -317,6 +318,24 @@ class SimpleCPUOffloadScheduler:
         Called by Scheduler after kv_cache_manager is ready."""
         self._gpu_block_pool = gpu_block_pool
 
+    def joint_lookup(self) -> JointBlockLookup:
+        if (
+            not self._lazy_mode
+            or self._gpu_block_pool is None
+            or self.num_cpu_blocks < 2
+            or any(
+                size != self.hash_block_size or size != self.block_size
+                for size in self.group_block_sizes
+            )
+        ):
+            raise ValueError(
+                "Layer restore requires aligned lazy offload with usable CPU pages"
+            )
+        return JointBlockLookup(self._gpu_block_pool, self.cpu_block_pool)
+
+    def load_pending(self, req_id: str) -> bool:
+        return req_id in self._reqs_to_load or req_id in self._abandoned_reqs_to_load
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -380,8 +399,39 @@ class SimpleCPUOffloadScheduler:
         request: "Request",
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
+        restore: "LayerRestore | None" = None,
     ) -> None:
         req_id = request.request_id
+        if restore is not None:
+            assert restore.tokens == num_external_tokens and not self.load_pending(
+                req_id
+            )
+            assert self._gpu_block_pool is not None
+            targets = []
+            sources = []
+            for gid, holes in restore.holes.items():
+                for col, src in holes.items():
+                    dst = blocks.blocks[gid][col]
+                    assert dst.pool is self._gpu_block_pool and dst.ref_cnt > 0
+                    assert not dst.is_null and dst.block_hash is None
+                    assert (
+                        src.pool is self.cpu_block_pool
+                        and src.block_hash
+                        == make_block_hash_with_group_id(request.block_hashes[col], gid)
+                    )
+                    targets.append(dst)
+                    sources.append(src)
+            # Admission and allocation run synchronously without CPU pool writes.
+            # Take the transfer pins only once allocation has succeeded.
+            self.cpu_block_pool.touch(sources)
+            self._gpu_block_pool.touch(targets)
+            self._reqs_to_load[req_id] = LoadRequestState(
+                request=request,
+                transfer_meta=TransferMeta(
+                    [p.block_id for p in targets], [p.block_id for p in sources]
+                ),
+            )
+            return
         block_ids_by_group = blocks.get_block_ids()
         num_groups = len(block_ids_by_group)
 

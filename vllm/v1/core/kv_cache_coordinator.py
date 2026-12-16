@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -12,6 +12,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     dcp_world_size_for_kv_cache_spec,
+    make_block_hash_with_group_id,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -29,6 +30,34 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+class JointBlockLookup:
+    """Read-only view for aligned Full and Mamba lookups during admission."""
+
+    def __init__(self, gpu: BlockPool, cpu: BlockPool):
+        self.gpu = gpu
+        self.cpu = cpu
+        self.null_block = gpu.null_block
+        self.hash_block_size = gpu.hash_block_size
+        if cpu.hash_block_size != self.hash_block_size:
+            raise ValueError("Inconsistent hash geometry")
+
+    def get_cached_block(
+        self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+    ) -> list[KVCacheBlock] | None:
+        result = []
+        for group in kv_cache_group_ids:
+            key = make_block_hash_with_group_id(block_hash, group)
+            pool = self.gpu
+            page = pool.cached_block_hash_to_block.get_one_block(key)
+            if page is None:
+                pool = self.cpu
+                page = pool.cached_block_hash_to_block.get_one_block(key)
+            if page is None or page.pool is not pool or page.block_hash != key:
+                return None
+            result.append(page)
+        return result
 
 
 def _validate_prefix_cache_retention_interval(
@@ -895,6 +924,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
+        lookup: JointBlockLookup | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
         """
         Find the longest cache hit using an iterative fixed-point algorithm.
@@ -976,7 +1006,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     block_hashes=block_hashes,
                     max_length=_max_length,
                     kv_cache_group_ids=group_ids,
-                    block_pool=self.single_type_managers[first_group_id].block_pool,
+                    block_pool=cast(BlockPool, lookup)
+                    if lookup is not None
+                    else self.single_type_managers[first_group_id].block_pool,
                     kv_cache_spec=spec,
                     drop_eagle_block=drop_eagle_block,
                     alignment_tokens=self._cache_hit_alignment_tokens,

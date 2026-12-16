@@ -382,6 +382,78 @@ def _alloc_and_register(
 # ---------------------------------------------------------------------------
 # Test 1a: Eager store-and-load roundtrip
 # ---------------------------------------------------------------------------
+def _layer_restore_fixture():
+    from types import SimpleNamespace
+
+    from tests.v1.core.test_single_type_kv_cache_manager import _restore_case
+
+    manager, req, lookup = _restore_case({(0, 3), (3, 1)})
+    config = manager.kv_cache_config
+    config.kv_cache_tensors = [
+        KVCacheTensor(
+            size=129 * 16,
+            layers=["model.layers.0"],
+            layer_stride=129 * 16,
+            block_stride=16,
+        )
+    ]
+    cfg = SimpleNamespace(
+        kv_events_config=None,
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, world_size=1),
+        model_config=SimpleNamespace(max_model_len=64),
+        max_in_flight_tokens=64,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+    )
+    offload = SimpleCPUOffloadScheduler(cfg, config, 129 * 16, 4, 4, lazy_offload=True)
+    offload.bind_gpu_block_pool(lookup.gpu)
+    offload.cpu_block_pool = lookup.cpu
+    blocks, _, _, plan = manager.get_joint_blocks(req, offload.joint_lookup())
+    assert (
+        manager.allocate_slots(
+            req,
+            0,
+            new_computed_blocks=blocks,
+            num_external_computed_tokens=16,
+            delay_cache_blocks=True,
+            restore=plan,
+        )
+        is not None
+    )
+    return manager, req, offload, plan
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_layer_restore_pins(cancel):
+    manager, req, offload, plan = _layer_restore_fixture()
+    table = manager.get_blocks(req.request_id)
+    offload.update_state_after_alloc(req, table, 16, plan)
+    transfer = offload._reqs_to_load[req.request_id].transfer_meta
+    targets = [table.blocks[0][3], table.blocks[3][1]]
+    assert transfer.gpu_block_ids == [p.block_id for p in targets]
+    assert transfer.cpu_block_ids == [
+        plan.holes[0][3].block_id,
+        plan.holes[3][1].block_id,
+    ]
+    assert all(p.ref_cnt == 2 and p.block_hash is None for p in targets)
+    assert offload.cpu_block_pool.get_num_free_blocks() == 126
+    if cancel:
+        offload._reqs_to_load[req.request_id].load_event = 1
+        offload.request_finished(req, [])
+        manager.free(req)
+        assert all(p.ref_cnt == 1 for p in targets)
+    offload.update_connector_output(
+        KVConnectorOutput(finished_recving={req.request_id})
+    )
+    assert not offload.load_pending(req.request_id)
+    assert offload.cpu_block_pool.get_num_free_blocks() == 128
+    if not cancel:
+        manager.cache_blocks(req, 16)
+        manager.free(req)
+    assert all((p.block_hash is None) == cancel for p in targets)
+    assert manager.block_pool.get_num_free_blocks() == 128
+
+
 def test_eager_store_and_load_roundtrip() -> None:
     """Eager mode: store blocks on compute, complete store, verify cache hit."""
     fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)

@@ -318,6 +318,26 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+        self.layer_connector = None
+        self.layer_lookup = None
+        self._retry_gpu = None
+        if (
+            isinstance(vllm_config.additional_config, dict)
+            and vllm_config.additional_config.get("hybrid_layer_restore") is True
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.v1 import (
+                simple_cpu_offload_connector as simple_cpu,
+            )
+
+            if (
+                not isinstance(self.connector, simple_cpu.SimpleCPUOffloadConnector)
+                or not kv_cache_config.hybrid_per_layer
+            ):
+                raise ValueError(
+                    "Layer restore needs per-layer SimpleCPUOffloadConnector"
+                )
+            self.layer_connector = self.connector
+            self.layer_lookup = self.connector.joint_lookup()
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -913,19 +933,47 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                restore = None
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
-                    (
-                        new_computed_blocks,
-                        num_new_local_computed_tokens,
-                        request.shared_prefix_boundary,
-                        hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request)
+                    if self.layer_connector is not None:
+                        if self.layer_connector.load_pending(request_id):
+                            break
+                        if self._retry_gpu is request:
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(request)
+                        else:
+                            assert self.layer_lookup is not None
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                                restore,
+                            ) = self.kv_cache_manager.get_joint_blocks(
+                                request, self.layer_lookup
+                            )
+                            if restore:
+                                num_external_computed_tokens = restore.tokens
+                                load_kv_async = True
+                        connector_prefix_cache_queries = (
+                            request.num_tokens - num_new_local_computed_tokens
+                        )
+                        connector_prefix_cache_hits = num_external_computed_tokens
+                    else:
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            request.shared_prefix_boundary,
+                            hit_diverged,
+                        ) = self._get_local_prefix_cache_hit(request)
 
                     # Get externally-cached tokens if using a KVConnector.
-                    if self.connector is not None:
+                    if self.connector is not None and self.layer_connector is None:
                         # Present a block-aligned local hit to the connector so
                         # a strictly longer remote hit can supersede a local
                         # sub-block tail without racing its copy-on-write.
@@ -1168,10 +1216,13 @@ class Scheduler(SchedulerInterface):
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
+                    restore=restore,
                 )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if restore:
+                        self._retry_gpu = request
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -1183,21 +1234,31 @@ class Scheduler(SchedulerInterface):
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
                 # needed for this request.
-                if self.connector is not None:
+                if self._retry_gpu is request:
+                    self._retry_gpu = None
+                if restore:
+                    assert self.layer_connector is not None
+                    self.layer_connector.update_state_after_alloc(
+                        request,
+                        self.kv_cache_manager.get_blocks(request_id),
+                        num_external_computed_tokens,
+                        restore,
+                    )
+                elif self.connector is not None:
                     self.connector.update_state_after_alloc(
                         request,
                         self.kv_cache_manager.get_blocks(request_id),
                         num_external_computed_tokens,
                     )
-                    if (
-                        self.connector_prefix_cache_stats is not None
-                        and connector_prefix_cache_queries != 0
-                    ):
-                        self.connector_prefix_cache_stats.record(
-                            num_tokens=connector_prefix_cache_queries,
-                            num_hits=connector_prefix_cache_hits,
-                            preempted=request.num_preemptions > 0,
-                        )
+                if (
+                    self.connector_prefix_cache_stats is not None
+                    and connector_prefix_cache_queries != 0
+                ):
+                    self.connector_prefix_cache_stats.record(
+                        num_tokens=connector_prefix_cache_queries,
+                        num_hits=connector_prefix_cache_hits,
+                        preempted=request.num_preemptions > 0,
+                    )
 
                 # Record at admission so unscheduled lookups are not counted.
                 if did_prefix_cache_lookup:
@@ -2545,6 +2606,8 @@ class Scheduler(SchedulerInterface):
 
         # Second pass: set status and free requests
         for request in valid_requests:
+            if self._retry_gpu is request:
+                self._retry_gpu = None
             delay_free_blocks = False
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 delay_free_blocks = (
@@ -2927,6 +2990,9 @@ class Scheduler(SchedulerInterface):
         assert self.connector is not None
 
         if request.request_id in self.failed_recving_kv_req_ids:
+            if self.layer_connector is not None:
+                request.num_computed_tokens = 0
+                self._retry_gpu = request
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:

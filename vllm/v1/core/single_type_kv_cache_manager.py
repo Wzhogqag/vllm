@@ -131,6 +131,7 @@ class SingleTypeKVCacheManager(ABC):
         # This is only used to track the RUNNING requests, we do not track the
         # data for preempted ones.
         self.num_cached_block: dict[str, int] = {}
+        self._restore_columns: dict[str, set[int]] = {}
 
         self.kv_cache_group_id = kv_cache_group_id
         self._null_block = block_pool.null_block
@@ -361,6 +362,21 @@ class SingleTypeKVCacheManager(ABC):
         if self._record_new_block_ids:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
 
+    def restore_columns(self, request_id: str, holes: set[int], tokens: int) -> None:
+        pages = self.req_to_blocks[request_id]
+        assert len(pages) == tokens // self.block_size
+        first = min(holes)
+        split = len(pages) - len(holes)
+        assert self.num_cached_block[request_id] == split
+        targets = iter(pages[split:])
+        resident = iter(pages[first:split])
+        pages[first:] = [
+            next(targets) if i in holes else next(resident)
+            for i in range(first, len(pages))
+        ]
+        self.num_cached_block[request_id] = first
+        self._restore_columns[request_id] = holes
+
     def batch_block_count(self, request_id: str, num_tokens: int) -> int | None:
         """Return exact demand without mutation; zero must be a no-op."""
         return None
@@ -532,6 +548,13 @@ class SingleTypeKVCacheManager(ABC):
             reachable_boundaries=reachable_boundaries,
             dcp_world_size=self.dcp_world_size,
         )
+        holes = self._restore_columns.pop(request.request_id, None)
+        if holes:
+            assert max(holes) < num_full_blocks
+            block_mask = [
+                i in holes and (block_mask is None or block_mask[i - num_cached_blocks])
+                for i in range(num_cached_blocks, num_full_blocks)
+            ]
         self.block_pool.cache_full_blocks(
             request=request,
             blocks=self.req_to_blocks[request.request_id],
@@ -587,6 +610,7 @@ class SingleTypeKVCacheManager(ABC):
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
+        self._restore_columns.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 

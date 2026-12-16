@@ -81,7 +81,7 @@ class SimpleCPUOffloadWorker:
 
     def register_kv_caches(
         self,
-        kv_caches: dict[str, torch.Tensor],
+        kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
     ) -> None:
         """Register GPU KV caches and allocate pinned CPU tensors.
         The worker will infer the underlying raw storage from the kv_caches.
@@ -96,7 +96,10 @@ class SimpleCPUOffloadWorker:
             logger.warning("No KV caches to offload.")
             return
 
-        self.device = next(iter(kv_caches.values())).device
+        first = next(iter(kv_caches.values()))
+        if isinstance(first, list) and not first:
+            raise ValueError("Empty Mamba state")
+        self.device = (first[0] if isinstance(first, list) else first).device
 
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.num_blocks
@@ -125,7 +128,31 @@ class SimpleCPUOffloadWorker:
                 span = blocks_span
                 layer_names = kv_cache_tensor.layers[:1]
 
-            cache = kv_caches[name]
+            value = kv_caches[name]
+            if isinstance(value, list):
+                if not value:
+                    raise ValueError(f"Empty Mamba state for {name}")
+                cache = value[0]
+                for part in value:
+                    size = part.element_size()
+                    offset = part.storage_offset() * size
+                    width = size + sum(
+                        (n - 1) * stride * size
+                        for n, stride in zip(part.shape[1:], part.stride()[1:])
+                    )
+                    if (
+                        part.device != self.device
+                        or part.untyped_storage().data_ptr()
+                        != cache.untyped_storage().data_ptr()
+                        or not part.numel()
+                        or part.shape[0] != num_blocks
+                        or part.stride(0) * size != block_bytes
+                        or offset < start
+                        or offset + width > start + block_bytes
+                    ):
+                        raise ValueError(f"Invalid Mamba page layout for {name}")
+            else:
+                cache = value
             raw = torch.empty(0, dtype=torch.int8, device=cache.device).set_(
                 cache.untyped_storage()
             )
@@ -158,6 +185,11 @@ class SimpleCPUOffloadWorker:
             t.stride(0) * t.element_size() for t in unique_gpu_caches.values()
         ]
         total_bytes_per_block = sum(per_tensor_bpb)
+        if self.kv_cache_config.hybrid_per_layer is True and (
+            total_bytes_per_block * num_blocks
+            != self.kv_cache_config.kv_cache_tensors[0].size
+        ):
+            raise ValueError("Incomplete per-layer offload storage coverage")
 
         self.num_cpu_blocks = max(1, self.cpu_capacity_bytes // total_bytes_per_block)
 
