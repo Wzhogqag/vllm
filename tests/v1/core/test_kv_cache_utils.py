@@ -108,7 +108,9 @@ def layer_config():
     )
 
 
-def test_per_layer_preserves_normalized_pages_and_capacity(layer_config):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_per_layer_preserves_normalized_pages_and_capacity(layer_config, ordered):
+    layer_config.additional_config["layer_ordered_release"] = ordered
     full = FullAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
@@ -139,6 +141,8 @@ def test_per_layer_preserves_normalized_pages_and_capacity(layer_config):
     )
     assert pool.num_blocks == 16 * baseline.num_blocks
     assert generate_scheduler_kv_cache_config([pool]).hybrid_per_layer
+    assert generate_scheduler_kv_cache_config([pool]).layer_ordered_release is ordered
+    assert not baseline.layer_ordered_release
     assert not baseline.hybrid_per_layer
     assert pool.kv_cache_tensors[0].size == baseline.kv_cache_tensors[0].size == budget
 
@@ -148,6 +152,9 @@ def test_per_layer_rejects_unsupported_layouts(layer_config):
         get_kv_cache_groups(layer_config, {})
     layer_config.parallel_config.world_size = 2
     with pytest.raises(ValueError, match="single-device"):
+        get_kv_cache_groups(layer_config, {})
+    layer_config.additional_config = {"layer_ordered_release": True}
+    with pytest.raises(ValueError, match="requires hybrid_per_layer"):
         get_kv_cache_groups(layer_config, {})
 
 

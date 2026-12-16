@@ -151,6 +151,28 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        self._release_managers = self._deferred_managers = self.single_type_managers
+        if kv_cache_config.layer_ordered_release:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            groups = kv_cache_config.kv_cache_groups
+            if not kv_cache_config.hybrid_per_layer or any(
+                len(g.layer_names) != 1 for g in groups
+            ):
+                raise ValueError("layer_ordered_release requires one layer per group")
+            try:
+                layers = [extract_layer_index(g.layer_names[0]) for g in groups]
+            except (AssertionError, IndexError) as exc:
+                raise ValueError("Cannot resolve release layer index") from exc
+            if len(set(layers)) != len(layers) or any(i < 0 for i in layers):
+                raise ValueError("Expected unique nonnegative release layer indices")
+            self._release_managers = tuple(
+                self.single_type_managers[i]
+                for i in sorted(range(len(layers)), key=layers.__getitem__)
+            )
+            # The scheduler reverses the flattened list after the fence. Keep
+            # tail-first order within each layer, but expose low layers first.
+            self._deferred_managers = self._release_managers[::-1]
         # Match Mamba checkpoints to Eagle's attention replay boundary.
         if use_eagle:
             for manager in self.single_type_managers:
@@ -417,7 +439,7 @@ class KVCacheCoordinator(ABC):
         Args:
             request_id: The request ID.
         """
-        for manager in self.single_type_managers:
+        for manager in self._release_managers:
             manager.free(request_id)
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
@@ -432,10 +454,10 @@ class KVCacheCoordinator(ABC):
             request_id: The request ID.
 
         Returns:
-            The request's blocks in allocation order.
+            Blocks in reverse release order (allocation order by default).
         """
         blocks: list[KVCacheBlock] = []
-        for manager in self.single_type_managers:
+        for manager in self._deferred_managers:
             blocks.extend(manager.pop_blocks_for_free(request_id))
         return blocks
 
@@ -474,7 +496,7 @@ class KVCacheCoordinator(ABC):
                 free gap blocks between the prefill tail and decode window; other
                 manager types ignore it.
         """
-        for manager in self.single_type_managers:
+        for manager in self._release_managers:
             manager.remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )

@@ -1802,6 +1802,8 @@ def get_kv_cache_config_from_groups(
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
         hybrid_per_layer=per_layer_cache_enabled(vllm_config),
+        layer_ordered_release=per_layer_cache_enabled(vllm_config)
+        and vllm_config.additional_config.get("layer_ordered_release") is True,
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
@@ -2252,7 +2254,12 @@ def _ensure_min_page_size(
 
 def per_layer_cache_enabled(config: VllmConfig) -> bool:
     options = getattr(config, "additional_config", None)
-    return isinstance(options, dict) and options.get("hybrid_per_layer") is True
+    if not isinstance(options, dict):
+        return False
+    enabled = options.get("hybrid_per_layer") is True
+    if options.get("layer_ordered_release") is True and not enabled:
+        raise ValueError("layer_ordered_release requires hybrid_per_layer")
+    return enabled
 
 
 def get_kv_cache_groups(

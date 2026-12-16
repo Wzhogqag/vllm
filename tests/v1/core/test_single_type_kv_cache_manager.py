@@ -38,7 +38,7 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def _layer_manager(batched):
+def _layer_manager(batched, ordered=False, order=None):
     full = FullAttentionSpec(
         block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
@@ -53,9 +53,10 @@ def _layer_manager(batched):
         num_blocks=129,
         kv_cache_tensors=[],
         hybrid_per_layer=batched,
+        layer_ordered_release=ordered,
         kv_cache_groups=[
-            KVCacheGroupSpec([f"layer{i}"], full if i % 4 == 3 else linear)
-            for i in range(8)
+            KVCacheGroupSpec([f"model.layers.{i}"], full if i % 4 == 3 else linear)
+            for i in (range(8) if order is None else order)
         ],
         prefix_cache_retention_interval=0,
     )
@@ -64,9 +65,73 @@ def _layer_manager(batched):
     )
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_per_layer_joint_prefix_hit_after_release(batched):
-    manager = _layer_manager(batched)
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_per_layer_release_queue_and_pressure(ordered, deferred):
+    order = [7, 0, 4, 2, 3, 6, 1, 5]
+    manager = _layer_manager(True, ordered, order)
+    pool = manager.block_pool
+    req = Request("r", list(range(9)), SamplingParams(max_tokens=2), None)
+    req.block_hashes = [BlockHash(bytes([i]) * 32) for i in (1, 2)]
+    assert manager.allocate_slots(req, 8) is not None
+    groups = manager.coordinator.get_blocks("r")
+    assert [len(g) for g in groups] == [2] * len(order)
+    pinned = groups[0][0]
+    pool.touch([pinned])
+    if deferred:
+        blocks = manager.pop_blocks_for_free(req)
+        assert all(b.ref_cnt for b in blocks if not b.is_null)
+        pool.free_blocks(reversed(blocks))
+    else:
+        manager.free(req)
+    sequence = sorted(order) if ordered else (order[::-1] if deferred else order)
+    expected = [
+        b.block_id
+        for layer in sequence
+        for b in reversed(groups[order.index(layer)])
+        if not b.is_null and b is not pinned and b.block_hash is not None
+    ]
+    queue = pool.free_block_queue.get_all_free_blocks()
+    assert pinned.ref_cnt == 1 and len({b.block_id for b in queue}) == 127
+    assert len(expected) >= 9
+    assert [b.block_id for b in queue[-len(expected) :]] == expected
+    assert all(b.block_hash is None for b in queue[: -len(expected)])
+    taken = pool.get_new_blocks(127)
+    assert [b.block_id for b in taken[-len(expected) :]] == expected
+    assert all(b.ref_cnt == 1 and b.block_hash is None for b in taken)
+    pool.free_blocks([*taken, pinned])
+    assert pool.get_num_free_blocks() == 128
+
+
+def test_per_layer_retire_linear_without_releasing_full():
+    manager = _layer_manager(True, True, [3, 2, 1, 0])
+    pool = manager.block_pool
+    groups = manager.coordinator.single_type_managers
+    old = []
+    for i, group in enumerate(groups):
+        pages = pool.get_new_blocks(2)
+        group.req_to_blocks["r"] = pages
+        old.append(pages[0])
+        pool._insert_block_hash(
+            make_block_hash_with_group_id(BlockHash(b"x" * 32), i), pages[0], 4
+        )
+    manager.remove_skipped_blocks("r", 8)
+    queue = pool.free_block_queue.get_all_free_blocks()
+    assert [b.block_id for b in queue[-3:]] == [b.block_id for b in old[:0:-1]]
+    assert old[0].ref_cnt == 1
+    assert all(g.req_to_blocks["r"][1].ref_cnt == 1 for g in groups)
+
+
+def test_per_layer_duplicate_release_index():
+    with pytest.raises(ValueError, match="unique"):
+        _layer_manager(True, True, [0, 0, 2, 3])
+
+
+@pytest.mark.parametrize(
+    "batched,ordered", [(False, False), (True, False), (True, True)]
+)
+def test_per_layer_joint_prefix_hit_after_release(batched, ordered):
+    manager = _layer_manager(batched, ordered)
 
     def request(name):
         req = Request(name, list(range(9)), SamplingParams(max_tokens=2), None)

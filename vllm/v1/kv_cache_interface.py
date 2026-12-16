@@ -1444,6 +1444,9 @@ class KVCacheConfig:
     hybrid_per_layer: bool = False
     """Each hybrid layer has its own block table in the shared device pool."""
 
+    layer_ordered_release: bool = False
+    """Visit per-layer managers in model order when releasing cached pages."""
+
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:
         """IDs of cache groups that participate in external KV transfer."""
