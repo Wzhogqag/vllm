@@ -320,7 +320,7 @@ class Scheduler(SchedulerInterface):
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
         self.layer_connector = None
         self.layer_lookup = None
-        self._retry_gpu = None
+        self._retry_gpu: set[Request] = set()
         if (
             isinstance(vllm_config.additional_config, dict)
             and vllm_config.additional_config.get("hybrid_layer_restore") is True
@@ -940,8 +940,10 @@ class Scheduler(SchedulerInterface):
                     did_prefix_cache_lookup = True
                     if self.layer_connector is not None:
                         if self.layer_connector.load_pending(request_id):
-                            break
-                        if self._retry_gpu is request:
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            continue
+                        if request in self._retry_gpu:
                             (
                                 new_computed_blocks,
                                 num_new_local_computed_tokens,
@@ -958,6 +960,15 @@ class Scheduler(SchedulerInterface):
                                 request, self.layer_lookup
                             )
                             if restore:
+                                # Loads hold pages without occupying a running slot.
+                                # Bound reservations while allowing local work past.
+                                if (
+                                    len(self._inflight_prefills)
+                                    >= self.max_num_running_reqs
+                                ):
+                                    request_queue.pop_request()
+                                    step_skipped_waiting.prepend_request(request)
+                                    continue
                                 num_external_computed_tokens = restore.tokens
                                 load_kv_async = True
                         connector_prefix_cache_queries = (
@@ -1222,7 +1233,7 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     # The request cannot be scheduled.
                     if restore:
-                        self._retry_gpu = request
+                        self._retry_gpu.add(request)
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -1234,8 +1245,7 @@ class Scheduler(SchedulerInterface):
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
                 # needed for this request.
-                if self._retry_gpu is request:
-                    self._retry_gpu = None
+                self._retry_gpu.discard(request)
                 if restore:
                     assert self.layer_connector is not None
                     self.layer_connector.update_state_after_alloc(
@@ -2606,8 +2616,7 @@ class Scheduler(SchedulerInterface):
 
         # Second pass: set status and free requests
         for request in valid_requests:
-            if self._retry_gpu is request:
-                self._retry_gpu = None
+            self._retry_gpu.discard(request)
             delay_free_blocks = False
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 delay_free_blocks = (
@@ -2992,7 +3001,8 @@ class Scheduler(SchedulerInterface):
         if request.request_id in self.failed_recving_kv_req_ids:
             if self.layer_connector is not None:
                 request.num_computed_tokens = 0
-                self._retry_gpu = request
+                self._inflight_prefills.discard(request)
+                self._retry_gpu.add(request)
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:

@@ -36,10 +36,12 @@ def test_layer_restore_27b(monkeypatch):
 
     assert os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") == "0"
     restore = os.environ["HYBRID_VERSION"] == "3"
+    concurrency = int(os.environ.get("HYBRID_TEST_CONCURRENCY", "1"))
     transfer = (
         KVTransferConfig(
             kv_connector="SimpleCPUOffloadConnector",
             kv_role="kv_both",
+            kv_load_failure_policy="recompute",
             kv_connector_extra_config={
                 "lazy_offload": True,
                 "cpu_bytes_to_use": 2 << 30,
@@ -54,7 +56,7 @@ def test_layer_restore_27b(monkeypatch):
         tensor_parallel_size=1,
         distributed_executor_backend="uni",
         max_model_len=8704,
-        max_num_seqs=1,
+        max_num_seqs=concurrency,
         max_num_batched_tokens=4096,
         kv_cache_memory_bytes=2 << 30,
         enable_prefix_caching=True,
@@ -156,6 +158,23 @@ def test_layer_restore_27b(monkeypatch):
         pool.evict_blocks({gpu_get(linear[0]).block_id})
         cpu.evict_blocks({cpu_get(linear[0]).block_id})
         assert run(prompt) == reference and not loads
+        if concurrency > 1:
+            # The same two CPU sources must stay pinned until all copies finish.
+            shared = [linear[2], full[2]]
+            pool.evict_blocks({gpu_get(k).block_id for k in shared})
+            loads.clear()
+            outputs = llm.generate(
+                [TokensPrompt(prompt_token_ids=prompt) for _ in range(concurrency)],
+                params,
+                use_tqdm=False,
+            )
+            assert len(outputs) == concurrency
+            assert all(o.outputs[0].token_ids == reference for o in outputs)
+            assert len(set(loads)) == len(loads) == concurrency * len(shared)
+            assert not offload._reqs_to_load and not offload._load_event_to_reqs
+            assert all(cpu_get(k).ref_cnt == 0 for k in shared)
+            assert pool.get_num_free_blocks() == initial
+            print("concurrent_loads", len(loads))
     finally:
         core.shutdown()
 

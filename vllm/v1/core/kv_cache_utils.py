@@ -2285,14 +2285,13 @@ def get_kv_cache_groups(
             or transfer.kv_connector_extra_config.get("lazy_offload") is not True
             or transfer.kv_connector_extra_config.get("kv_offload_backend", "cpu")
             != "cpu"
-            or scheduler.max_num_seqs != 1
             or scheduler.async_scheduling
             or not cache.enable_prefix_caching
             or cache.prefix_cache_retention_interval != 0
             or (events and events.enable_kv_cache_events)
         ):
             raise ValueError(
-                "hybrid_layer_restore requires synchronous single-request APC "
+                "hybrid_layer_restore requires synchronous APC "
                 "with lazy SimpleCPUOffloadConnector"
             )
     if (

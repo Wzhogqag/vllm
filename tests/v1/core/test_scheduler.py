@@ -72,11 +72,14 @@ def test_layer_restore_completion(failed):
     scheduler.connector = scheduler.layer_connector = offload
     scheduler.kv_cache_manager = manager
     scheduler.failed_recving_kv_req_ids = {req.request_id} if failed else set()
+    scheduler._retry_gpu = set()
+    scheduler._inflight_prefills = {req}
     scheduler.finished_recving_kv_req_ids = {req.request_id}
     req.num_computed_tokens = 8 if failed else 16
     scheduler._update_waiting_for_remote_kv(req)
     if failed:
-        assert req.num_computed_tokens == 0 and scheduler._retry_gpu is req
+        assert req.num_computed_tokens == 0 and req in scheduler._retry_gpu
+        assert req not in scheduler._inflight_prefills
     else:
         manager.free(req)
     manager.new_step_starts()
@@ -84,17 +87,16 @@ def test_layer_restore_completion(failed):
     assert manager.block_pool.get_num_free_blocks() == 128
 
 
-def test_layer_restore_schedule(monkeypatch):
+def _layer_scheduler(monkeypatch, max_seqs=1):
     from tests.v1.simple_kv_offload.test_scheduler import _layer_restore_fixture
     from vllm.distributed.kv_transfer.kv_connector.v1 import (
         simple_cpu_offload_connector as simple,
     )
-    from vllm.v1.outputs import KVConnectorOutput
 
     manager, req, offload, _ = _layer_restore_fixture()
     manager.free(req)
     scheduler = create_scheduler(
-        max_num_seqs=1,
+        max_num_seqs=max_seqs,
         enable_prefix_caching=True,
         block_size=4,
         max_model_len=64,
@@ -112,6 +114,12 @@ def test_layer_restore_schedule(monkeypatch):
     monkeypatch.setattr(
         connector, "get_num_new_matched_tokens", Mock(side_effect=AssertionError)
     )
+    return scheduler, req, offload
+
+
+def test_layer_restore_schedule(monkeypatch):
+    scheduler, req, _ = _layer_scheduler(monkeypatch)
+    manager = scheduler.kv_cache_manager
     lookup = Mock(wraps=manager.get_joint_blocks)
     monkeypatch.setattr(manager, "get_joint_blocks", lookup)
     scheduler.add_request(req)
@@ -124,6 +132,87 @@ def test_layer_restore_schedule(monkeypatch):
     second = scheduler.schedule()
     assert second.num_scheduled_tokens[req.request_id] == 1
     assert lookup.call_count == 1
+
+
+def _share_prefix(req, name):
+    other = Request(name, list(range(17)), SamplingParams(max_tokens=2), None)
+    other.block_hashes = req.block_hashes.copy()
+    return other
+
+
+@pytest.mark.parametrize("outcome", ["abort", "fail", "success"])
+def test_layer_restore_shared_sources(monkeypatch, outcome):
+    scheduler, a, offload = _layer_scheduler(monkeypatch, 2)
+    b = _share_prefix(a, "other")
+    for req in (a, b):
+        scheduler.add_request(req)
+    manager = scheduler.kv_cache_manager
+    meta = scheduler.schedule().kv_connector_metadata
+    assert meta.load_cpu_blocks[:2] == meta.load_cpu_blocks[2:]
+    assert len(set(meta.load_gpu_blocks)) == 4
+    sources = [offload.cpu_block_pool.blocks[i] for i in meta.load_cpu_blocks[:2]]
+    assert all(p.ref_cnt == 2 for p in sources)
+    assert scheduler.schedule().total_num_scheduled_tokens == 0
+    if outcome == "abort":
+        scheduler.finish_requests(a.request_id, RequestStatus.FINISHED_ABORTED)
+        assert all(p.ref_cnt == 2 for p in sources)
+    if outcome == "fail":
+        scheduler._handle_failed_recving({a.request_id})
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_recving={a.request_id, b.request_id})
+    )
+    assert all(p.ref_cnt == 0 for p in sources)
+    assert not offload._load_event_to_reqs
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens[b.request_id] == 1
+    if outcome == "abort":
+        assert a.request_id not in scheduler.requests
+    elif outcome == "success":
+        assert step.num_scheduled_tokens[a.request_id] == 1
+    else:
+        assert a not in scheduler._retry_gpu
+        assert not step.kv_connector_metadata.load_gpu_blocks
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert manager.block_pool.get_num_free_blocks() == 128
+
+
+def test_layer_restore_retry_is_per_request(monkeypatch):
+    scheduler, a, _ = _layer_scheduler(monkeypatch, 2)
+    b = _share_prefix(a, "other")
+    for req in (a, b):
+        scheduler.add_request(req)
+    scheduler.schedule()
+    ids = {a.request_id, b.request_id}
+    scheduler._handle_failed_recving(ids)
+    scheduler._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving=ids))
+    for req in (a, b):
+        assert scheduler._try_promote_blocked_waiting_request(req)
+    assert scheduler._retry_gpu == {a, b}
+    scheduler.finish_requests(a.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler._retry_gpu == {b}
+    assert scheduler.schedule().num_scheduled_tokens == {b.request_id: 13}
+    assert not scheduler._retry_gpu
+
+
+def test_layer_restore_limits_pins_but_allows_local_work(monkeypatch):
+    scheduler, a, offload = _layer_scheduler(monkeypatch, 1)
+    b = _share_prefix(a, "other")
+    cold = Request("cold", [18], SamplingParams(max_tokens=2), None)
+    for req in (a, b, cold):
+        scheduler.add_request(req)
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"cold": 1}
+    assert offload.load_pending(a.request_id)
+    assert not offload.load_pending(b.request_id)
+    assert len(step.kv_connector_metadata.load_gpu_blocks) == 2
+
+
+def test_layer_restore_skip_stale_load(monkeypatch):
+    scheduler, a, offload = _layer_scheduler(monkeypatch)
+    monkeypatch.setattr(offload, "load_pending", lambda rid: rid == a.request_id)
+    scheduler.add_request(a)
+    scheduler.add_request(Request("cold", [18], SamplingParams(max_tokens=2), None))
+    assert scheduler.schedule().num_scheduled_tokens == {"cold": 1}
 
 
 def test_make_scheduled_encoder_input_stats_output_embeddings():
