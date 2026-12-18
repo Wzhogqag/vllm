@@ -139,11 +139,20 @@ def test_layer_restore_27b(monkeypatch):
             llm.llm_engine.step()
         assert not offload.has_pending_stores() and all(cpu_get(k) for k in keys)
         loads = []
+        batches = []
         original = offload.build_connector_meta
 
         def record(output):
             meta = original(output)
             loads.extend(meta.load_gpu_blocks)
+            if meta.load_gpu_blocks:
+                reqs = meta.load_event_to_reqs[meta.load_event]
+                batches.append(
+                    [
+                        offload._reqs_to_load[rid].transfer_meta.cpu_block_ids
+                        for rid in reqs
+                    ]
+                )
             return meta
 
         monkeypatch.setattr(offload, "build_connector_meta", record)
@@ -161,8 +170,18 @@ def test_layer_restore_27b(monkeypatch):
         if concurrency > 1:
             # The same two CPU sources must stay pinned until all copies finish.
             shared = [linear[2], full[2]]
-            pool.evict_blocks({gpu_get(k).block_id for k in shared})
+            # The preceding local recomputation can leave duplicate GPU hashes.
+            # Remove every replica of each key so both holes really exist.
+            replicas = [
+                {p.block_id for p in pool.blocks if p.block_hash == k} for k in shared
+            ]
+            print("shared_gpu_replicas", [len(ids) for ids in replicas])
+            assert all(replicas)
+            pool.evict_blocks(set.union(*replicas))
+            assert all(gpu_get(k) is None and cpu_get(k) for k in shared)
+            sources = {cpu_get(k).block_id for k in shared}
             loads.clear()
+            batches.clear()
             outputs = llm.generate(
                 [TokensPrompt(prompt_token_ids=prompt) for _ in range(concurrency)],
                 params,
@@ -170,7 +189,11 @@ def test_layer_restore_27b(monkeypatch):
             )
             assert len(outputs) == concurrency
             assert all(o.outputs[0].token_ids == reference for o in outputs)
-            assert len(set(loads)) == len(loads) == concurrency * len(shared)
+            print("shared_cpu_batches", batches)
+            assert len(batches) == 1 and len(batches[0]) == concurrency
+            assert all(set(ids) == sources for ids in batches[0])
+            assert len(set(loads)) == len(loads) == concurrency * len(shared), loads
+            assert all(gpu_get(k) for k in shared)
             assert not offload._reqs_to_load and not offload._load_event_to_reqs
             assert all(cpu_get(k).ref_cnt == 0 for k in shared)
             assert pool.get_num_free_blocks() == initial
