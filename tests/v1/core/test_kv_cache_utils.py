@@ -168,6 +168,39 @@ def test_per_layer_restore_config(layer_config, max_seqs):
         get_kv_cache_groups(layer_config, {})
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"blocks_per_chunk": 2},
+        {"hybrid_ssd_bytes": 0},
+        {"secondary_tiers": [{"type": "p2p"}]},
+        {"eviction_policy": "arc"},
+    ],
+)
+def test_per_layer_native_tiering_config(layer_config, bad):
+    layer_config.additional_config["hybrid_layer_restore"] = True
+    layer_config.kv_events_config = None
+    layer_config.scheduler_config.async_scheduling = False
+    layer_config.cache_config.enable_prefix_caching = True
+    options = {
+        "spec_name": "TieringOffloadingSpec",
+        "hybrid_ssd_bytes": 4096,
+        "blocks_per_chunk": 1,
+        "secondary_tiers": [{"type": "fs"}],
+    }
+    layer_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config=options,
+    )
+    with pytest.raises(ValueError, match="aligned Mamba"):
+        get_kv_cache_groups(layer_config, {})
+    options.update(bad)
+    with pytest.raises(ValueError, match="TieringOffloadingSpec"):
+        get_kv_cache_groups(layer_config, {})
+
+
 def test_per_layer_rejects_unsupported_layouts(layer_config):
     with pytest.raises(ValueError, match="aligned Mamba"):
         get_kv_cache_groups(layer_config, {})

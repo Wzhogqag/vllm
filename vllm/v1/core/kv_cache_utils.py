@@ -2278,13 +2278,32 @@ def get_kv_cache_groups(
         scheduler = vllm_config.scheduler_config
         cache = vllm_config.cache_config
         events = vllm_config.kv_events_config
+        options = transfer.kv_connector_extra_config if transfer else {}
+        tiers = options.get("secondary_tiers")
+        simple = (
+            transfer is not None
+            and transfer.kv_connector == "SimpleCPUOffloadConnector"
+            and options.get("lazy_offload") is True
+            and options.get("kv_offload_backend", "cpu") == "cpu"
+        )
+        tiered = (
+            transfer is not None
+            and transfer.kv_connector == "OffloadingConnector"
+            and transfer.kv_load_failure_policy == "recompute"
+            and options.get("spec_name") == "TieringOffloadingSpec"
+            and options.get("blocks_per_chunk") == 1
+            and options.get("eviction_policy", "lru") == "lru"
+            and type(options.get("hybrid_ssd_bytes")) is int
+            and options["hybrid_ssd_bytes"] > 0
+            and isinstance(tiers, list)
+            and len(tiers) == 1
+            and isinstance(tiers[0], dict)
+            and tiers[0].get("type") == "fs"
+        )
         if (
             transfer is None
-            or transfer.kv_connector != "SimpleCPUOffloadConnector"
+            or not (simple or tiered)
             or transfer.kv_role != "kv_both"
-            or transfer.kv_connector_extra_config.get("lazy_offload") is not True
-            or transfer.kv_connector_extra_config.get("kv_offload_backend", "cpu")
-            != "cpu"
             or scheduler.async_scheduling
             or not cache.enable_prefix_caching
             or cache.prefix_cache_retention_interval != 0
@@ -2292,7 +2311,8 @@ def get_kv_cache_groups(
         ):
             raise ValueError(
                 "hybrid_layer_restore requires synchronous APC "
-                "with lazy SimpleCPUOffloadConnector"
+                "with lazy SimpleCPUOffloadConnector or single-page, bounded "
+                "TieringOffloadingSpec (LRU, one fs tier, recompute)"
             )
     if (
         vllm_config.scheduler_config.disable_hybrid_kv_cache_manager

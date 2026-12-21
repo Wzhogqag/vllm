@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadPromMetrics,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    LayerOffload,
     OffloadingConnectorScheduler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -40,8 +41,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 )
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator, JointBlockLookup
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, LayerRestore
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -184,10 +185,43 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)
         return max(0, bound - num_computed_tokens)
 
+    def joint_lookup(self) -> JointBlockLookup:
+        manager = self._kv_cache_manager
+        assert manager is not None and manager.kv_cache_config.hybrid_per_layer
+        assert self.scheduler.layers is None
+        transfer = self._vllm_config.kv_transfer_config
+        assert transfer is not None
+        layers = LayerOffload(
+            self.scheduler,
+            manager.block_pool,
+            transfer.kv_connector_extra_config["hybrid_ssd_bytes"],
+        )
+        self.scheduler.layers = layers
+        manager.layer_allocation = layers
+        return JointBlockLookup(manager.block_pool, None, layers.lookup_end)
+
+    def load_pending(self, request_id: str) -> bool:
+        status = self.scheduler._req_status.get(request_id)
+        return bool(status and status.transfer_jobs)
+
+    def has_pending_block_frees(self) -> bool:
+        return (
+            self.scheduler.layers is not None and self.scheduler.has_pending_push_work()
+        )
+
     def update_state_after_alloc(
-        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+        self,
+        request: "Request",
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        restore: LayerRestore | None = None,
     ):
         assert self.connector_scheduler is not None
+        if self.scheduler.layers is not None:
+            if restore is not None:
+                assert restore.tokens == num_external_tokens
+                self.scheduler.layers.load(request, blocks, restore)
+            return
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens
         )
@@ -234,6 +268,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None
+        if self.scheduler.layers is not None and self.scheduler._jobs:
+            return False
         self.connector_scheduler.reset_cache()
         return True
 

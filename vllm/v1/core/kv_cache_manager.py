@@ -4,7 +4,7 @@
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, Protocol, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -39,8 +39,24 @@ logger = init_logger(__name__)
 @dataclass
 class LayerRestore:
     tokens: int
-    # Group -> absolute logical column -> CPU source. Never sent to the worker.
+    # Group -> absolute logical column -> external source. Scheduler-only.
     holes: dict[int, dict[int, KVCacheBlock]]
+
+
+class LayerAllocation(Protocol):
+    """Pressure and recovery checks after both capacity checks, before mutation."""
+
+    def prepare(
+        self,
+        request: Request,
+        count: int,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        restore: LayerRestore | None,
+    ) -> bool | None:
+        """Return True to allocate, False to retry GPU-only, None to wait for I/O."""
+        ...
+
+    def committed(self) -> None: ...
 
 
 @dataclass
@@ -163,6 +179,8 @@ class KVCacheManager:
         enable_mamba_fine_grained_prefix_cache: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
+        self.layer_allocation: LayerAllocation | None = None
+        self.waiting_for_layer_io = False
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -510,6 +528,7 @@ class KVCacheManager:
         """
         # When loading KV data asynchronously, we may have zero new tokens to
         # compute while still allocating slots for externally computed tokens.
+        self.waiting_for_layer_io = False
         if num_new_tokens == 0 and num_external_computed_tokens == 0:
             raise ValueError(
                 "num_new_tokens must be greater than 0 when there are no "
@@ -630,6 +649,14 @@ class KVCacheManager:
             # Cannot allocate new blocks
             return None
 
+        if self.layer_allocation is not None:
+            admitted = self.layer_allocation.prepare(
+                request, num_blocks_to_allocate, new_computed_block_list, restore
+            )
+            if not admitted:
+                self.waiting_for_layer_io = admitted is None
+                return None
+
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
@@ -654,6 +681,8 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+        if self.layer_allocation is not None:
+            self.layer_allocation.committed()
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.

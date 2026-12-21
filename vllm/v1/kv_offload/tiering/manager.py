@@ -8,8 +8,8 @@ and zero or more secondary tiers (Storage, Network, etc.) to provide
 hierarchical KV cache offloading.
 
 Key Design Principles:
-1. Always offload to all tiers — When a chunk is stored to the primary tier,
-   it is cascaded to ALL secondary tiers
+1. Cascade to all tiers by default. Single-layer caches defer the cascade
+   until slot pressure to avoid changing the GPU release order.
 2. Primary tier is the gateway — Secondary tiers cannot access GPU memory
    directly; all data flows through the CPU primary tier
 3. Staged promotion — Chunks in secondary tiers must be promoted to the
@@ -21,8 +21,10 @@ Key Design Principles:
 """
 
 import time
-from collections.abc import Collection, Iterable, Sequence
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
@@ -46,6 +48,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -195,6 +198,7 @@ class TieringOffloadingManager(OffloadingManager):
         """
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+        self.layers: LayerTierCache | None = None
 
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
@@ -332,6 +336,8 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
+                if self.layers is not None:
+                    self.layers.complete_io(transfer_job, completed_job)
 
     @override
     def lookup(
@@ -686,7 +692,9 @@ class TieringOffloadingManager(OffloadingManager):
         # Step 1: Complete store in primary tier (makes chunks loadable)
         self.primary_tier.complete_store(keys, req_context, success)
 
-        if success:
+        if self.layers is not None:
+            self.layers.complete_backup(keys, success)
+        elif success:
             # Step 2: Cascade to ALL secondary tiers
             # For each secondary tier, call primary.prepare_read() to get the
             # LoadStoreSpec AND to increment ref_cnt (protecting chunks from
@@ -895,6 +903,8 @@ class TieringOffloadingManager(OffloadingManager):
             finished_req_ids.append(req_id)
 
         self.primary_tier.reset_cache()
+        if self.layers is not None:
+            self.layers.reset()
 
         for req_id in finished_req_ids:
             del self._req_state[req_id]
@@ -933,6 +943,10 @@ class TieringOffloadingManager(OffloadingManager):
         fails, preserve the primary mmap because a failed tier may still use it.
         """
         shutdown_error: Exception | None = None
+        if self.layers is not None:
+            for tier in self.secondary_tiers:
+                tier.drain_jobs()
+            self._process_finished_jobs()
         for tier_idx, tier in enumerate(self.secondary_tiers):
             try:
                 tier.shutdown()
@@ -950,3 +964,187 @@ class TieringOffloadingManager(OffloadingManager):
             raise shutdown_error
 
         self.primary_tier.shutdown()
+
+
+class LayerTierCache:
+    """Bounded, single-writer index over the native CPU and filesystem tiers.
+
+    The scheduler is the sole owner of this index. Only acknowledged files
+    participate in lookup. Reads reserve a real CPU slot before submission.
+    Writers reserve their whole file (including the temporary rename path)
+    until completion. A file never overwrites another resident copy.
+    """
+
+    def __init__(self, owner: TieringOffloadingManager, max_bytes: int):
+        from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
+
+        self.owner = owner
+        self.cpu = owner.primary_tier
+        policy = self.cpu._policy
+        (fs,) = owner.secondary_tiers
+        if not isinstance(policy, LRUCachePolicy) or not isinstance(
+            fs, FileSystemTierManager
+        ):
+            raise ValueError("Layer tiering needs an LRU primary and one fs tier")
+        self.policy = policy
+        self.fs = fs
+        self.capacity = max_bytes // fs._block_size
+        if self.capacity < 1 or self.cpu._num_chunks < 1:
+            raise ValueError("Each tier must hold at least one full page")
+        mapper = fs.file_mapper
+        # A new namespace prevents adopting stale files or deleting another
+        # engine's cache. The caller owns the per-run root and its cleanup.
+        Path(f"{mapper.base_path}_r{mapper.rank}").mkdir(mode=0o700)
+        self.ends: dict[OffloadKey, int] = {}
+        self.files: OrderedDict[OffloadKey, None] = OrderedDict()
+        self.writing: set[OffloadKey] = set()
+        self.reading: set[OffloadKey] = set()
+        self.failed_writes: set[OffloadKey] = set()
+        self.counts: Counter[str] = Counter()
+        owner.layers = self
+
+    @property
+    def available(self) -> int:
+        return self.capacity - len(self.files) - len(self.writing)
+
+    def in_cpu(self, key: OffloadKey) -> bool:
+        chunk = self.policy.get(key)
+        return chunk is not None and chunk.is_ready
+
+    def lookup_end(self, key: OffloadKey) -> int | None:
+        if key in self.files or self.in_cpu(key):
+            return self.ends.get(key)
+        return None
+
+    def discard_file(self, key: OffloadKey) -> None:
+        if key in self.reading or key not in self.files:
+            raise ValueError("Cannot discard an absent or in-flight file")
+        Path(self.fs.file_mapper.get_file_name(key)).unlink(missing_ok=True)
+        del self.files[key]
+        if self.policy.get(key) is None:
+            self.ends.pop(key, None)
+
+    def discard_cpu(self, key: OffloadKey) -> None:
+        self.cpu.release_idle(key)
+        self.failed_writes.discard(key)
+        if key not in self.files:
+            self.ends.pop(key, None)
+
+    def reset(self) -> None:
+        assert not self.writing
+        # Includes promotions reserved but never submitted before reset.
+        self.reading.clear()
+        for key in list(self.files):
+            self.discard_file(key)
+        self.ends.clear()
+        self.failed_writes.clear()
+        self.counts.clear()
+
+    def complete_backup(self, keys: Collection[OffloadKey], success: bool) -> None:
+        self.counts["d2h" if success else "d2h_failed"] += len(keys)
+        if not success:
+            for key in keys:
+                self.ends.pop(key, None)
+
+    def write(self, keys: list[OffloadKey], context: ReqContext) -> None:
+        assert keys and len(keys) == len(set(keys)) <= self.available
+        assert self.writing.isdisjoint(keys) and self.files.keys().isdisjoint(keys)
+        self.writing.update(keys)
+        job = self.owner.create_store_job(keys, context)
+        self.fs.submit_store(job)
+
+    def complete_io(self, job: TransferJob, result: JobResult) -> None:
+        if job.is_promotion:
+            self.reading.difference_update(job.keys)
+            loaded = job.keys if result.success else result.successful_keys or ()
+            for key in loaded:
+                self.files.move_to_end(key)
+            self.counts["ssd_read"] += len(loaded)
+            if not result.success:
+                # Native fs stops at the first bad row. Untouched suffix rows
+                # are still valid files, with no allocated primary slot.
+                bad = list(job.keys)[len(loaded)]
+                self.discard_file(bad)
+                self.counts["read_failed"] += 1
+            return
+        self.writing.difference_update(job.keys)
+        if result.success:
+            self.files.update(dict.fromkeys(job.keys))
+            self.failed_writes.difference_update(job.keys)
+            self.counts["ssd_write"] += len(job.keys)
+        else:
+            # A failed batch may have published a prefix before the error.
+            for key in job.keys:
+                Path(self.fs.file_mapper.get_file_name(key)).unlink(missing_ok=True)
+            self.failed_writes.update(job.keys)
+            self.counts["write_failed"] += len(job.keys)
+
+    def make_room(
+        self,
+        count: int,
+        context: ReqContext,
+        protected: set[OffloadKey],
+        survives: Callable[[OffloadKey], bool],
+        *,
+        pressure: bool,
+        retiring: Collection[OffloadKey] = (),
+    ) -> int:
+        """Reclaim duplicates first, then stage idle primary LRU victims.
+
+        Only a pending GPU allocation that will reuse cached physical pages
+        may remove a final copy. Promotions and speculative backups cannot.
+        The caller retries from a fresh snapshot after any asynchronous I/O.
+        """
+        needed = count - self.cpu._get_num_free_chunks()
+        if needed <= 0:
+            return count
+        idle = self.policy.evictable_chunks
+        for key in list(idle):
+            if key in protected:
+                continue
+            if key in self.files or survives(key):
+                if key in self.files and not survives(key) and key not in retiring:
+                    self.counts["cpu_to_ssd"] += 1
+                else:
+                    self.counts["cpu_duplicate"] += 1
+                self.discard_cpu(key)
+                self.counts["cpu_released"] += 1
+                needed -= 1
+                if not needed:
+                    return count
+        free = self.cpu._get_num_free_chunks()
+        if free or self.writing or self.reading or self.cpu._num_write_pending_chunks:
+            return free
+        candidates = [k for k in idle if k not in protected][:needed]
+        if not candidates:
+            return 0
+
+        # Remove only redundant files while there are any such copies.
+        for key in list(self.files):
+            if self.available >= len(candidates):
+                break
+            if survives(key) or key in idle:
+                self.discard_file(key)
+                self.counts["ssd_duplicate"] += 1
+        if (
+            not self.available
+            and pressure
+            and self.cpu._num_evictable_cache_chunks == self.cpu._num_chunks
+        ):
+            # Do not erase a disk-only target of this restore, or any file
+            # which is still needed to back a GPU victim of this allocation.
+            for key in list(self.files):
+                if key not in protected and key not in retiring:
+                    if self.failed_writes:
+                        raise OSError("Previous SSD write failed, CPU retained")
+                    self.discard_file(key)
+                    self.counts["last_copy"] += 1
+                    if self.available == len(candidates):
+                        break
+
+        spill = candidates[: self.available]
+        if spill:
+            if self.failed_writes.issuperset(spill):
+                raise OSError("Cannot make room after SSD write failure, CPU retained")
+            self.write(spill, context)
+        return 0

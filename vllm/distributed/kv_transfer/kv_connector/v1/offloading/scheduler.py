@@ -28,7 +28,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, LayerRestore
+from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 from vllm.v1.kv_cache_interface import (
@@ -54,8 +56,10 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     TierFilter,
     TierMatcher,
+    get_offload_group_idx,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.manager import LayerTierCache, TieringOffloadingManager
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -542,6 +546,7 @@ class OffloadingConnectorScheduler:
             spec, vllm_config, kv_cache_config
         )
         self.manager: OffloadingManager = spec.get_manager()
+        self.layers: LayerOffload | None = None
         self._connector_stats = OffloadingConnectorStats()
 
         full_attention_groups: list[int] = []
@@ -1742,7 +1747,8 @@ class OffloadingConnectorScheduler:
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
-        self._update_req_states(scheduler_output)
+        if self.layers is None:
+            self._update_req_states(scheduler_output)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1772,11 +1778,15 @@ class OffloadingConnectorScheduler:
                 for jid in self._block_id_to_pending_jobs[bid]
             )
 
-        partial_store_jobs = self._build_partial_tail_store_jobs(scheduler_output)
-        normal_store_jobs = self._build_store_jobs(scheduler_output)
+        if self.layers is not None:
+            store_jobs = self.layers.stores
+            self.layers.stores = {}
+        else:
+            store_jobs = self._build_partial_tail_store_jobs(scheduler_output)
+            store_jobs.update(self._build_store_jobs(scheduler_output))
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
-            store_jobs=partial_store_jobs | normal_store_jobs,
+            store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
         )
 
@@ -1784,7 +1794,7 @@ class OffloadingConnectorScheduler:
         # Signal on_request_finished and clean up state where possible.
         for req_id in scheduler_output.finished_req_ids or ():
             req_status = self._req_status.get(req_id)
-            if req_status is None:
+            if req_status is None or req_status.finished_signaled:
                 continue
             req_status.finished_signaled = True
             self.manager.on_request_finished(req_status.req_context)
@@ -1863,6 +1873,8 @@ class OffloadingConnectorScheduler:
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
                 self.manager.complete_store(job_status.keys, req_status.req_context)
+                if self.layers is not None:
+                    self.layers.release_sources(job_id)
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
                 if self._chunks_being_loaded:
@@ -1923,6 +1935,13 @@ class OffloadingConnectorScheduler:
             return False, None
 
         self._maybe_observe_lookup_async_delay(req_status)
+
+        if self.layers is not None:
+            req_status.finished_signaled = True
+            self.manager.on_request_finished(req_status.req_context)
+            if not req_status.transfer_jobs:
+                del self._req_status[request.request_id]
+            return False, None
 
         # Update offload keys with final block hash so _build_store_jobs can
         # create store jobs for the last block(s) on the next schedule step.
@@ -1995,3 +2014,239 @@ class OffloadingConnectorScheduler:
 
     def shutdown(self) -> None:
         self.manager.shutdown()
+
+
+class LayerOffload:
+    """Join V3's sparse admission plan to native one-page transfer jobs."""
+
+    def __init__(
+        self, scheduler: OffloadingConnectorScheduler, pool: BlockPool, max_bytes: int
+    ):
+        manager = scheduler.manager
+        if not isinstance(manager, TieringOffloadingManager):
+            raise ValueError("Per-layer offload needs the tiering manager")
+        self.scheduler = scheduler
+        self.pool = pool
+        self.manager = manager
+        groups = scheduler.config.kv_group_configs
+        self.n_groups = len(groups)
+        if scheduler.config.blocks_per_chunk != 1 or any(
+            group.group_idx != idx or group.tokens_per_block != pool.hash_block_size
+            for idx, group in enumerate(groups)
+        ):
+            raise ValueError("Layer offload needs one native chunk per aligned page")
+        self.cache = LayerTierCache(manager, max_bytes)
+        self.stores: dict[int, TransferJob] = {}
+        self.pins: dict[int, list[KVCacheBlock]] = {}
+        self.victims: list[tuple[KVCacheBlock, OffloadKey]] = []
+
+    def lookup_end(self, key: BlockHashWithGroupId) -> int | None:
+        return self.cache.lookup_end(OffloadKey(key))
+
+    def _queue(
+        self, req_id: str, pages: dict[OffloadKey, KVCacheBlock], *, store: bool
+    ) -> None:
+        scheduler = self.scheduler
+        status = scheduler._req_status[req_id]
+        keys = sorted(pages, key=get_offload_group_idx)
+        sizes = [0] * self.n_groups
+        for key in keys:
+            sizes[get_offload_group_idx(key)] += 1
+        # At one block per chunk every offset within a chunk is zero. The
+        # explicit block IDs can be sparse, including within a single group.
+        gpu = GPULoadStoreSpec(
+            [pages[k].block_id for k in keys], sizes, [0] * self.n_groups
+        )
+        jid = scheduler._generate_job_id()
+        ctx = status.req_context
+        if store:
+            assert len(keys) <= self.cache.cpu._get_num_free_chunks()
+            dest = self.manager.prepare_store(keys, ctx)
+            assert dest and dest.keys_to_store == keys and not dest.evicted_keys
+            for key in keys:
+                end = pages[key].block_hash_num_tokens
+                assert end and end % self.pool.hash_block_size == 0
+                self.cache.ends[key] = end
+            self.pins[jid] = list(pages.values())
+            self.pool.touch(self.pins[jid])
+            self.stores[jid] = TransferJob(req_id, gpu, dest.store_spec)
+        else:
+            src = self.manager.prepare_load(keys, ctx)
+            scheduler._current_batch_load_jobs[jid] = TransferJob(req_id, src, gpu)
+        status.transfer_jobs.add(jid)
+        scheduler._jobs[jid] = TransferJobStatus(
+            req_id, scheduler.config.num_workers, set(keys), store
+        )
+
+    def release_sources(self, jid: int) -> None:
+        pages = self.pins.pop(jid)
+        self.pool.free_blocks(pages)
+        # These pages were at the head when real demand triggered the
+        # transfer. Restore that order, after any free uncached slots.
+        queue = self.pool.free_block_queue
+        blanks = []
+        while (first := queue.fake_free_list_head.next_free_block) is not None:
+            if first is queue.fake_free_list_tail or first.block_hash is not None:
+                break
+            blanks.append(queue.popleft())
+        idle = [p for p in pages if not p.ref_cnt and p.block_hash is not None]
+        for page in idle:
+            queue.remove(page)
+        queue.prepend_n(blanks + idle)
+
+    def load(
+        self, request: Request, blocks: KVCacheBlocks, restore: LayerRestore
+    ) -> None:
+        targets = {}
+        for gid, holes in restore.holes.items():
+            for col, src in holes.items():
+                dst = blocks.blocks[gid][col]
+                assert not dst.is_null and dst.block_hash is None
+                assert src.block_hash is not None
+                key = OffloadKey(src.block_hash)
+                assert self.cache.in_cpu(key)
+                targets[key] = dst
+        self._queue(request.request_id, targets, store=False)
+
+    def _victims(
+        self, count: int, hits: tuple[Sequence[KVCacheBlock], ...]
+    ) -> list[tuple[KVCacheBlock, OffloadKey]]:
+        # The allocator touches local hits in *all* groups before taking
+        # external or new slots. Their idle pages count against the budget.
+        held = {
+            page.block_id
+            for group in hits
+            for page in group
+            if not page.ref_cnt and not page.is_null
+        }
+        needed = count - len(held)
+        result = []
+        queue = self.pool.free_block_queue
+        page = queue.fake_free_list_head.next_free_block
+        while needed > 0:
+            assert page is not None and page is not queue.fake_free_list_tail
+            if page.block_id not in held:
+                needed -= 1
+                if page.block_hash is not None:
+                    result.append((page, OffloadKey(page.block_hash)))
+            page = page.next_free_block
+        return result
+
+    def prepare(
+        self,
+        request: Request,
+        count: int,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        restore: LayerRestore | None,
+    ) -> bool | None:
+        if self.pins:
+            return None
+        self.manager._maybe_process_finished_jobs()
+        cache = self.cache
+        ctx = self.scheduler._req_status[request.request_id].req_context
+        holes: set[OffloadKey] = set()
+        if restore:
+            for group in restore.holes.values():
+                for source in group.values():
+                    assert source.block_hash is not None
+                    key = OffloadKey(source.block_hash)
+                    if cache.lookup_end(key) != source.block_hash_num_tokens:
+                        return None  # a read failed since the dry lookup
+                    holes.add(key)
+            if len(holes) > cache.cpu._num_chunks:
+                cache.counts["restore_no_space"] += 1
+                return False
+
+        victims = self._victims(count, hits)
+        if not victims and not holes:
+            return True
+        retiring = {p.block_id for p, _ in victims}
+        survivors = {
+            OffloadKey(p.block_hash)
+            for p in self.pool.blocks
+            if p.block_hash is not None and p.block_id not in retiring
+        }
+        displaced = {k: p for p, k in victims if k not in survivors}
+        missing = {k: p for k, p in displaced.items() if cache.lookup_end(k) is None}
+
+        # Re-run the full lookup on retry, including references and capacity.
+        # No GPU destinations are allocated just to wait for a disk read.
+        if missing:
+            if any(cache.policy.get(k) is not None for k in missing):
+                return None
+            n = min(len(missing), cache.cpu._num_chunks)
+            free = cache.make_room(
+                n,
+                ctx,
+                holes,
+                survivors.__contains__,
+                pressure=True,
+                retiring=displaced.keys(),
+            )
+            if free:
+                self._queue(
+                    request.request_id, dict(islice(missing.items(), free)), store=True
+                )
+                return None
+            if self.scheduler.has_pending_push_work() or cache.reading:
+                return None
+            if restore:
+                cache.counts["restore_no_space"] += 1
+                return False
+            # A single allocation can retire more unique pages than both
+            # lower tiers can hold. Only the excess is lost on GPU reuse.
+            assert not cache.available and not cache.cpu._get_num_free_chunks()
+            assert set(cache.files).issubset(displaced)
+        absent = sorted(key for key in holes if not cache.in_cpu(key))
+        if absent:
+            if any(cache.policy.get(key) is not None for key in absent):
+                return None
+            free = cache.make_room(
+                len(absent),
+                ctx,
+                holes,
+                survivors.__contains__,
+                pressure=False,
+                retiring=displaced.keys(),
+            )
+            if free:
+                for key in absent[:free]:
+                    assert key in cache.files
+                    if not self.manager._initiate_promotion(0, key, ctx):
+                        raise RuntimeError("Reserved promotion slot lost")
+                    cache.reading.add(key)
+                return None
+            if self.scheduler.has_pending_push_work() or cache.reading:
+                return None
+            cache.counts["restore_no_space"] += 1
+            return False
+        self.victims = victims
+        return True
+
+    def committed(self) -> None:
+        if not self.victims:
+            return
+        counts = self.cache.counts
+        removed = set()
+        for page, key in self.victims:
+            if page.block_hash == key:
+                continue
+            counts["gpu_released"] += 1
+            if (
+                key in removed
+                or self.pool.cached_block_hash_to_block.get_one_block(
+                    BlockHashWithGroupId(key)
+                )
+                is not None
+            ):
+                counts["gpu_duplicate"] += 1
+            elif self.cache.in_cpu(key):
+                counts["gpu_to_cpu"] += 1
+            elif key in self.cache.files:
+                counts["gpu_to_ssd_backed"] += 1
+            else:
+                assert not self.cache.available
+                assert not self.cache.cpu._get_num_free_chunks()
+                counts["last_copy"] += 1
+            removed.add(key)
+        self.victims = []

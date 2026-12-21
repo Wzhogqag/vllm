@@ -326,15 +326,21 @@ class Scheduler(SchedulerInterface):
             and vllm_config.additional_config.get("hybrid_layer_restore") is True
         ):
             from vllm.distributed.kv_transfer.kv_connector.v1 import (
+                offloading_connector as native,
+            )
+            from vllm.distributed.kv_transfer.kv_connector.v1 import (
                 simple_cpu_offload_connector as simple_cpu,
             )
 
             if (
-                not isinstance(self.connector, simple_cpu.SimpleCPUOffloadConnector)
+                not isinstance(
+                    self.connector,
+                    (simple_cpu.SimpleCPUOffloadConnector, native.OffloadingConnector),
+                )
                 or not kv_cache_config.hybrid_per_layer
             ):
                 raise ValueError(
-                    "Layer restore needs per-layer SimpleCPUOffloadConnector"
+                    "Layer restore requires a supported per-layer connector"
                 )
             self.layer_connector = self.connector
             self.layer_lookup = self.connector.joint_lookup()
@@ -1232,7 +1238,7 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
-                    if restore:
+                    if restore and not self.kv_cache_manager.waiting_for_layer_io:
                         self._retry_gpu.add(request)
 
                     # NOTE: we need to untouch the request from the encode cache

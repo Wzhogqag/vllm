@@ -6769,3 +6769,172 @@ def test_update_draft_token_ids_in_output_strips_padding():
         -1,
     ]
     assert scheduler_output.num_invalid_spec_tokens == {request.request_id: 2}
+
+
+@pytest.fixture
+def tier_scheduler(tmp_path):
+    """A real scheduler, CPU pool and fs, with worker DMA completed by tests."""
+    from transformers import OPTConfig
+
+    from tests.v1.core.test_single_type_kv_cache_manager import _restore_case
+    from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector as off
+    from vllm.v1.kv_offload.base import OffloadKey
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        block_size=4,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+    )
+    manager, req, lookup = _restore_case({(0, 3), (3, 1), (3, 3)})
+    cfg = scheduler.vllm_config
+    cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "blocks_per_chunk": 1,
+            "cpu_bytes_to_use": 4 * 4096,
+            "hybrid_ssd_bytes": 6 * 4096,
+            "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+        },
+    )
+    connector = off.OffloadingConnector(
+        cfg, off.KVConnectorRole.SCHEDULER, manager.kv_cache_config
+    )
+    try:
+        scheduler.connector = scheduler.layer_connector = connector
+        scheduler.kv_cache_manager = manager
+        scheduler.kv_cache_config = manager.kv_cache_config
+        scheduler.log_stats = False
+        connector.bind_kv_cache_manager(manager)
+        scheduler.layer_lookup = connector.joint_lookup()
+        scheduler.add_request(req)
+        layers = connector.scheduler.layers
+        ctx = connector.scheduler._req_status[req.request_id].req_context
+        cache = layers.cache
+        sources = {
+            OffloadKey(b.block_hash): b.block_hash_num_tokens
+            for b in lookup.cpu.blocks
+            if b.block_hash
+        }
+        cache.ends.update(sources)
+        cache.owner.prepare_store(list(sources), ctx)
+        cache.owner.complete_store(list(sources), ctx)
+        disk = [k for k in sources if k[-1] == 3]
+        cache.write(disk, ctx)
+        cache.fs.drain_jobs()
+        cache.owner._process_finished_jobs()
+        for k in disk:
+            cache.discard_cpu(k)
+        yield scheduler, req, layers, sources
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_tier_restore_shared_sparse_and_reverse_completion(tier_scheduler, cancel):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+
+    scheduler, first, layers, sources = tier_scheduler
+    requests = [first] + [_share_prefix(first, f"other{i}") for i in range(3)]
+    for req in requests[1:]:
+        scheduler.add_request(req)
+    manager = scheduler.kv_cache_manager
+    fs = layers.cache.fs
+    for req in requests:
+        _, _, _, plan = manager.get_joint_blocks(req, scheduler.layer_lookup)
+        assert plan.tokens == 16 and set(plan.holes[3]) == {1, 3}
+    assert not layers.manager.has_pending_work()
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    assert len(layers.manager._jobs) == 1
+    fs.drain_jobs()
+    jobs = scheduler.schedule().kv_connector_metadata.load_jobs
+    assert len(jobs) == 4 and layers.cache.counts["ssd_read"] == 2
+    assert {tuple(j.dst_spec.group_sizes) for j in jobs.values()} == {(1, 0, 0, 2)}
+    assert len({tuple(j.src_spec.chunk_ids) for j in jobs.values()}) == 1
+    assert len({b for j in jobs.values() for b in j.dst_spec.block_ids}) == 12
+    assert all(layers.cache.policy.get(k).ref_cnt == 4 for k in sources)
+    if cancel:
+        scheduler.finish_requests(first.request_id, RequestStatus.FINISHED_ABORTED)
+    for remaining, jid in enumerate(reversed(jobs), 1):
+        meta = common.OffloadingWorkerMetadata(completed_jobs={jid: 1})
+        scheduler._update_from_kv_xfer_finished(
+            KVConnectorOutput(
+                finished_recving={jobs[jid].req_id}, kv_connector_worker_meta=meta
+            )
+        )
+        assert all(layers.cache.policy.get(k).ref_cnt == 4 - remaining for k in sources)
+    assert not layers.scheduler.has_pending_push_work()
+    step = scheduler.schedule()
+    assert len(step.num_scheduled_tokens) == 4 - int(cancel)
+    assert set(step.num_scheduled_tokens.values()) == {1}
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not layers.scheduler._req_status
+    assert manager.block_pool.get_num_free_blocks() == 128
+
+
+def test_tier_cancel_before_disk_receipt(tier_scheduler):
+    scheduler, req, layers, _ = tier_scheduler
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    layers.cache.fs.drain_jobs()
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    assert not layers.manager.has_pending_work() and not layers.manager._req_state
+    assert not layers.scheduler._jobs and not layers.cache.reading
+    assert layers.pool.get_num_free_blocks() == 128
+    assert layers.cache.cpu._num_evictable_cache_chunks == 3
+
+
+@pytest.mark.parametrize("batch", [1, 3, 6, 13])
+def test_tier_allocation_pressure_conserves_unique_keys(tier_scheduler, batch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+    from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+
+    scheduler, req, layers, _ = tier_scheduler
+    cache, pool = layers.cache, layers.pool
+    assert cache.cpu._num_chunks == 4 and cache.capacity == 6
+    assert scheduler.reset_prefix_cache(reset_connector=True)
+
+    def fill(pages, start):
+        for i, page in enumerate(pages, start):
+            key = make_block_hash_with_group_id(BlockHash(i.to_bytes(32, "big")), i % 4)
+            pool._insert_block_hash(key, page, 4)
+        pool.free_blocks(pages)
+
+    fill(pool.get_new_blocks(128), 1)
+    for t in range(1, 15):
+        for _ in range(30):
+            if layers.prepare(req, batch, (), None):
+                break
+            meta = layers.scheduler.build_connector_meta(SchedulerOutput.make_empty())
+            cache.fs.drain_jobs()
+            for jid in meta.store_jobs:
+                assert not scheduler.connector.reset_cache()
+                assert all(p.ref_cnt == 1 for p in layers.pins[jid])
+                layers.scheduler.update_connector_output(
+                    KVConnectorOutput(
+                        kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                            completed_jobs={jid: 1}
+                        )
+                    )
+                )
+            assert cache.available >= 0
+        else:
+            pytest.fail("allocation did not make progress")
+        blocks = pool.get_new_blocks(batch)
+        layers.committed()
+        fill(blocks, 129 + (t - 1) * batch)
+        gpu = {b.block_hash for b in pool.blocks if b.block_hash}
+        union = gpu | cache.policy.chunks.keys() | cache.files.keys()
+        assert len(union) == 128 + min(t * batch, 10)
+        assert cache.counts["last_copy"] == max(0, t * batch - 10)
+        assert set(cache.ends) == cache.policy.chunks.keys() | cache.files.keys()
+    assert not layers.pins and not layers.manager.has_pending_work()
+    assert cache.cpu._num_evictable_cache_chunks == 4
+    assert pool.get_num_free_blocks() == 128

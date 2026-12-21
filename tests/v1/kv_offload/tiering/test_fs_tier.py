@@ -969,3 +969,141 @@ def test_fs_tier_cross_tp_round_trip(tmp_path):
         assert torch.allclose(reader_tensor[1], expected)
     finally:
         reader.shutdown()
+
+
+@pytest.fixture
+def layer_files(fs_tier):
+    from vllm.v1.kv_offload.tiering.manager import (
+        CPUPrimaryTierOffloadingManager,
+        LayerTierCache,
+        TieringOffloadingManager,
+    )
+
+    fs, tensor = fs_tier
+    region = MagicMock()
+    region.create_kv_memoryview.return_value = memoryview(tensor.numpy())
+    cpu = CPUPrimaryTierOffloadingManager(3, region)
+    manager = TieringOffloadingManager(cpu, [fs])
+    cache = LayerTierCache(manager, 3 * fs._block_size + 1)
+    manager.on_new_request(_CTX)
+    keys = [key(i) for i in range(3)]
+    cache.ends.update(dict.fromkeys(keys, 16))
+    manager.prepare_store(keys, _CTX)
+    assert all(cache.lookup_end(k) is None for k in keys)
+    manager.complete_store(keys, _CTX)
+    yield cache, keys
+    manager.reset_cache()
+    manager.on_request_finished(_CTX)
+    cpu.shutdown()
+
+
+def test_layer_files_publish_after_receipt_and_protect_readers(layer_files):
+    cache, keys = layer_files
+    manager, cpu = cache.owner, cache.cpu
+    a, b, c = keys
+    cache.write([a, b], _CTX)
+    cache.write([c], _CTX)
+    assert cache.available == 0 and not cache.files
+    assert cpu._num_evictable_cache_chunks == 0
+    with pytest.raises(ValueError, match="in-flight"):
+        cache.discard_cpu(a)
+    cache.fs.drain_jobs()
+    assert not cache.files
+    manager._process_finished_jobs()
+    assert set(cache.files) == set(keys)
+    assert cpu._num_evictable_cache_chunks == 3
+    holders = [ReqContext(str(i)) for i in range(4)]
+    for ctx in holders:
+        manager.prepare_load([a], ctx)
+    for ctx in reversed(holders):
+        with pytest.raises(ValueError, match="in-flight"):
+            cache.discard_cpu(a)
+        manager.complete_load([a], ctx)
+    cache.discard_cpu(a)
+    assert cache.lookup_end(a) == 16
+    assert manager._initiate_promotion(0, a, _CTX)
+    cache.reading.add(a)
+    with pytest.raises(ValueError, match="in-flight"):
+        cache.discard_file(a)
+    manager.reset_cache()
+    assert not cache.files and not cache.ends and cache.available == 3
+    assert cpu._get_num_free_chunks() == 3 and not manager.has_pending_work()
+
+
+def test_layer_files_partial_promotion_and_reset(layer_files):
+    cache, keys = layer_files
+    manager = cache.owner
+    a, b, c = keys
+    cache.write(keys, _CTX)
+    cache.fs.drain_jobs()
+    manager._process_finished_jobs()
+    os.unlink(cache.fs.file_mapper.get_file_name(b))
+    for k in keys:
+        cache.discard_cpu(k)
+        assert manager._initiate_promotion(0, k, _CTX)
+        cache.reading.add(k)
+    manager._flush_pending_promotions()
+    cache.fs.drain_jobs()
+    manager._process_finished_jobs()
+    assert cache.in_cpu(a) and cache.lookup_end(b) is None
+    assert not cache.in_cpu(c) and cache.lookup_end(c) == 16
+    assert cache.counts["read_failed"] == 1 and cache.counts["ssd_read"] == 1
+    assert cache.cpu._get_num_free_chunks() == 2
+    assert manager._initiate_promotion(0, c, _CTX)
+    cache.reading.add(c)
+    manager._flush_pending_promotions()
+    manager.reset_cache()
+    assert not cache.files and not manager.has_pending_work()
+    assert not any(os.path.exists(cache.fs.file_mapper.get_file_name(k)) for k in keys)
+
+
+def test_layer_files_failed_write_retains_primary(layer_files, monkeypatch):
+    from vllm.v1.kv_offload.tiering.fs import manager as fs_impl
+
+    cache, keys = layer_files
+    store = fs_impl.batch_store_block
+
+    def partial(paths, view, offsets, *args):
+        store(paths[:1], view, offsets[:1], *args)
+        raise OSError("write failed after one page")
+
+    monkeypatch.setattr(fs_impl, "batch_store_block", partial)
+    cache.write(keys, _CTX)
+    cache.fs.drain_jobs()
+    cache.owner._process_finished_jobs()
+    assert not cache.writing and cache.available == 3
+    assert cache.cpu._num_evictable_cache_chunks == 3
+    assert all(cache.in_cpu(k) for k in keys)
+    assert not any(os.path.exists(cache.fs.file_mapper.get_file_name(k)) for k in keys)
+    assert cache.counts["write_failed"] == 3
+
+
+def test_layer_files_pressure_needs_no_reclaimable_duplicate(layer_files):
+    cache, keys = layer_files
+    manager = cache.owner
+    survives = set().__contains__
+
+    def make_room(pressure=True):
+        return cache.make_room(1, _CTX, set(), survives, pressure=pressure)
+
+    cache.write(keys, _CTX)
+    cache.fs.drain_jobs()
+    manager._process_finished_jobs()
+    for i in range(3, 6):
+        assert make_room() == 1
+        k = key(i)
+        manager.prepare_store([k], _CTX)
+        manager.complete_store([k], _CTX)
+        cache.ends[k] = 16
+    assert cache.counts["cpu_to_ssd"] == 3 and not cache.counts["last_copy"]
+    assert not make_room(pressure=False) and not manager.has_pending_work()
+    manager.prepare_load([key(3)], _CTX)
+    assert not make_room() and not cache.counts["last_copy"]
+    manager.complete_load([key(3)], _CTX)
+    assert not make_room() and cache.counts["last_copy"] == 1
+    assert keys[0] not in cache.files and cache.available == 0
+    cache.fs.drain_jobs()
+    manager._process_finished_jobs()
+    assert make_room() == 1
+    assert cache.counts["cpu_to_ssd"] == 4 and cache.counts["last_copy"] == 1
+    assert cache.available == 0

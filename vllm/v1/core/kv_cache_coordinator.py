@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import NamedTuple, cast
 
 from vllm.logger import init_logger
@@ -10,6 +10,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashWithGroupId,
     KVCacheBlock,
     dcp_world_size_for_kv_cache_spec,
     make_block_hash_with_group_id,
@@ -35,12 +36,20 @@ logger = init_logger(__name__)
 class JointBlockLookup:
     """Read-only view for aligned Full and Mamba lookups during admission."""
 
-    def __init__(self, gpu: BlockPool, cpu: BlockPool):
+    def __init__(
+        self,
+        gpu: BlockPool,
+        cpu: BlockPool | None,
+        external_end: Callable[[BlockHashWithGroupId], int | None] | None = None,
+    ):
         self.gpu = gpu
         self.cpu = cpu
+        self.external_end = external_end
+        if (cpu is None) == (external_end is None):
+            raise ValueError("Expected exactly one external cache view")
         self.null_block = gpu.null_block
         self.hash_block_size = gpu.hash_block_size
-        if cpu.hash_block_size != self.hash_block_size:
+        if cpu is not None and cpu.hash_block_size != self.hash_block_size:
             raise ValueError("Inconsistent hash geometry")
 
     def get_cached_block(
@@ -53,7 +62,17 @@ class JointBlockLookup:
             page = pool.cached_block_hash_to_block.get_one_block(key)
             if page is None:
                 pool = self.cpu
-                page = pool.cached_block_hash_to_block.get_one_block(key)
+                if pool is not None:
+                    page = pool.cached_block_hash_to_block.get_one_block(key)
+                else:
+                    assert self.external_end is not None
+                    end = self.external_end(key)
+                    if end is None:
+                        return None
+                    # A logical source only. The native offloader resolves and
+                    # pins the actual CPU slot after GPU admission succeeds.
+                    page = KVCacheBlock(-1)
+                    page.set_block_hash(key, end)
             if page is None or page.pool is not pool or page.block_hash != key:
                 return None
             result.append(page)

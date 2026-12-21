@@ -96,6 +96,15 @@ class CPUOffloadingManager(OffloadingManager):
     def _free_chunk(self, chunk: ChunkStatus) -> None:
         self._free_list.append(chunk.chunk_id)
 
+    def release_idle(self, key: OffloadKey) -> None:
+        """Release one idle slot after the caller has verified its other copy."""
+        chunk = self._policy.get(key)
+        if chunk is None or chunk.ref_cnt != 0:
+            raise ValueError("Cannot reclaim an absent or in-flight chunk")
+        self._policy.remove(key)
+        self._num_evictable_cache_chunks -= 1
+        self._free_chunk(chunk)
+
     def _get_load_store_spec(
         self,
         keys: Iterable[OffloadKey],
