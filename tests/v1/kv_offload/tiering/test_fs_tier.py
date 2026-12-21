@@ -1076,6 +1076,11 @@ def test_layer_files_failed_write_retains_primary(layer_files, monkeypatch):
     assert all(cache.in_cpu(k) for k in keys)
     assert not any(os.path.exists(cache.fs.file_mapper.get_file_name(k)) for k in keys)
     assert cache.counts["write_failed"] == 3
+    monkeypatch.setattr(fs_impl, "batch_store_block", store)
+    cache.write(keys, _CTX)
+    cache.fs.drain_jobs()
+    cache.owner._process_finished_jobs()
+    assert not cache.failed_writes and set(cache.files) == set(keys)
 
 
 def test_layer_files_pressure_needs_no_reclaimable_duplicate(layer_files):
@@ -1084,7 +1089,7 @@ def test_layer_files_pressure_needs_no_reclaimable_duplicate(layer_files):
     survives = set().__contains__
 
     def make_room(pressure=True):
-        return cache.make_room(1, _CTX, set(), survives, pressure=pressure)
+        return cache.make_room(1, _CTX, set(), survives, max_evictions=int(pressure))
 
     cache.write(keys, _CTX)
     cache.fs.drain_jobs()

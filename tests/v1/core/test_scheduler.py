@@ -6938,3 +6938,61 @@ def test_tier_allocation_pressure_conserves_unique_keys(tier_scheduler, batch):
     assert not layers.pins and not layers.manager.has_pending_work()
     assert cache.cpu._num_evictable_cache_chunks == 4
     assert pool.get_num_free_blocks() == 128
+
+
+def test_tier_spill_retains_physical_order_and_logical_lru(tier_scheduler):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+
+    scheduler, req, layers, _ = tier_scheduler
+    queue = layers.pool.free_block_queue
+    before = queue.get_all_free_blocks()
+    # The unselected cache page in between these two must keep its position.
+    a, b = before[-4], before[-2]
+    selected = {a.block_hash: a, b.block_hash: b}
+    layers._queue(req.request_id, selected, store=True)
+    (jid,) = layers.pins
+    assert not scheduler.connector.reset_cache()
+    layers.scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    layers.scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                completed_jobs={jid: 1}
+            )
+        )
+    )
+    assert [p.block_id for p in before] == [
+        p.block_id for p in queue.get_all_free_blocks()
+    ]
+    assert list(layers.cache.policy.evictable_chunks)[-2:] == list(selected)
+
+
+def test_tier_reclaim_spare_gpu_copy_before_last_file(tier_scheduler):
+    from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+
+    scheduler, req, layers, _ = tier_scheduler
+    assert scheduler.reset_prefix_cache(reset_connector=True)
+    cache, pool = layers.cache, layers.pool
+    pages = pool.get_new_blocks(128)
+    for i, page in enumerate(pages):
+        raw = BlockHash(min(126, i).to_bytes(32, "big"))
+        pool._insert_block_hash(make_block_hash_with_group_id(raw, 0), page, 4)
+    pool.free_blocks(pages)
+    ctx = layers.scheduler._req_status[req.request_id].req_context
+    for i in range(10):
+        k = make_block_hash_with_group_id(BlockHash(bytes([i]) * 32), 1)
+        cache.ends[k] = 4
+        cache.owner.prepare_store([k], ctx)
+        cache.owner.complete_store([k], ctx)
+        if i < 6:
+            cache.write([k], ctx)
+            cache.fs.drain_jobs()
+            cache.owner._process_finished_jobs()
+            cache.discard_cpu(k)
+    assert not cache.available and not cache.cpu._get_num_free_chunks()
+    assert layers.prepare(req, 1, (), None) is None
+    assert layers.prepare(req, 1, (), None)
+    (reused,) = pool.get_new_blocks(1)
+    layers.committed()
+    assert reused is pages[-2] and not cache.counts["last_copy"]
+    assert cache.counts["gpu_duplicate"] == 1
+    pool.free_blocks([reused])

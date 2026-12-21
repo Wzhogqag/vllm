@@ -999,7 +999,7 @@ class LayerTierCache:
         self.files: OrderedDict[OffloadKey, None] = OrderedDict()
         self.writing: set[OffloadKey] = set()
         self.reading: set[OffloadKey] = set()
-        self.failed_writes: set[OffloadKey] = set()
+        self.failed_writes: Counter[OffloadKey] = Counter()
         self.counts: Counter[str] = Counter()
         owner.layers = self
 
@@ -1026,7 +1026,7 @@ class LayerTierCache:
 
     def discard_cpu(self, key: OffloadKey) -> None:
         self.cpu.release_idle(key)
-        self.failed_writes.discard(key)
+        self.failed_writes.pop(key, None)
         if key not in self.files:
             self.ends.pop(key, None)
 
@@ -1047,8 +1047,16 @@ class LayerTierCache:
                 self.ends.pop(key, None)
 
     def write(self, keys: list[OffloadKey], context: ReqContext) -> None:
-        assert keys and len(keys) == len(set(keys)) <= self.available
-        assert self.writing.isdisjoint(keys) and self.files.keys().isdisjoint(keys)
+        if (
+            not keys
+            or len(keys) > self.available
+            or len(set(keys)) != len(keys)
+            or not self.writing.isdisjoint(keys)
+            or not self.files.keys().isdisjoint(keys)
+        ):
+            raise ValueError("Invalid or over-budget file reservation")
+        if any(self.failed_writes[k] >= 2 for k in keys):
+            raise OSError("Repeated SSD write failure, CPU retained")
         self.writing.update(keys)
         job = self.owner.create_store_job(keys, context)
         self.fs.submit_store(job)
@@ -1070,7 +1078,8 @@ class LayerTierCache:
         self.writing.difference_update(job.keys)
         if result.success:
             self.files.update(dict.fromkeys(job.keys))
-            self.failed_writes.difference_update(job.keys)
+            for key in job.keys:
+                self.failed_writes.pop(key, None)
             self.counts["ssd_write"] += len(job.keys)
         else:
             # A failed batch may have published a prefix before the error.
@@ -1086,7 +1095,7 @@ class LayerTierCache:
         protected: set[OffloadKey],
         survives: Callable[[OffloadKey], bool],
         *,
-        pressure: bool,
+        max_evictions: int,
         retiring: Collection[OffloadKey] = (),
     ) -> int:
         """Reclaim duplicates first, then stage idle primary LRU victims.
@@ -1128,7 +1137,7 @@ class LayerTierCache:
                 self.counts["ssd_duplicate"] += 1
         if (
             not self.available
-            and pressure
+            and max_evictions > 0
             and self.cpu._num_evictable_cache_chunks == self.cpu._num_chunks
         ):
             # Do not erase a disk-only target of this restore, or any file
@@ -1139,12 +1148,10 @@ class LayerTierCache:
                         raise OSError("Previous SSD write failed, CPU retained")
                     self.discard_file(key)
                     self.counts["last_copy"] += 1
-                    if self.available == len(candidates):
+                    if self.available == min(max_evictions, len(candidates)):
                         break
 
         spill = candidates[: self.available]
         if spill:
-            if self.failed_writes.issuperset(spill):
-                raise OSError("Cannot make room after SSD write failure, CPU retained")
             self.write(spill, context)
         return 0

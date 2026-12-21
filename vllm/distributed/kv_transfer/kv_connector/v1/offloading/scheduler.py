@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import Any, NamedTuple
@@ -79,7 +80,7 @@ class TransferJobStatus:
     # decremented as each worker reports completion. Job is done at 0.
     pending_count: int
     # Offload keys this job covers; passed to manager.complete_*().
-    keys: set[OffloadKey]
+    keys: Collection[OffloadKey]
     is_store: bool
     # Store source blocks fenced after the request finishes.
     deferred_fence_block_ids: list[int] | None = None
@@ -2038,6 +2039,7 @@ class LayerOffload:
         self.cache = LayerTierCache(manager, max_bytes)
         self.stores: dict[int, TransferJob] = {}
         self.pins: dict[int, list[KVCacheBlock]] = {}
+        self.queue_prefix: list[KVCacheBlock] = []
         self.victims: list[tuple[KVCacheBlock, OffloadKey]] = []
 
     def lookup_end(self, key: BlockHashWithGroupId) -> int | None:
@@ -2067,6 +2069,18 @@ class LayerOffload:
                 end = pages[key].block_hash_num_tokens
                 assert end and end % self.pool.hash_block_size == 0
                 self.cache.ends[key] = end
+            # Only a single pressure batch may be outstanding. Keep interleaved
+            # already-backed pages in their original positions across DMA.
+            assert not self.pins
+            remaining = {p.block_id for p in pages.values()}
+            queue = self.pool.free_block_queue
+            node = queue.fake_free_list_head.next_free_block
+            while remaining:
+                assert node is not None and node is not queue.fake_free_list_tail
+                if node.block_hash is not None:
+                    self.queue_prefix.append(node)
+                remaining.discard(node.block_id)
+                node = node.next_free_block
             self.pins[jid] = list(pages.values())
             self.pool.touch(self.pins[jid])
             self.stores[jid] = TransferJob(req_id, gpu, dest.store_spec)
@@ -2075,14 +2089,16 @@ class LayerOffload:
             scheduler._current_batch_load_jobs[jid] = TransferJob(req_id, src, gpu)
         status.transfer_jobs.add(jid)
         scheduler._jobs[jid] = TransferJobStatus(
-            req_id, scheduler.config.num_workers, set(keys), store
+            req_id, scheduler.config.num_workers, tuple(pages), store
         )
 
     def release_sources(self, jid: int) -> None:
         pages = self.pins.pop(jid)
         self.pool.free_blocks(pages)
-        # These pages were at the head when real demand triggered the
-        # transfer. Restore that order, after any free uncached slots.
+        self._after_blanks(self.queue_prefix)
+        self.queue_prefix.clear()
+
+    def _after_blanks(self, pages: list[KVCacheBlock]) -> None:
         queue = self.pool.free_block_queue
         blanks = []
         while (first := queue.fake_free_list_head.next_free_block) is not None:
@@ -2093,6 +2109,25 @@ class LayerOffload:
         for page in idle:
             queue.remove(page)
         queue.prepend_n(blanks + idle)
+
+    def _use_duplicates(
+        self, n: int, excluded: set[int], survivors: Counter[OffloadKey]
+    ) -> bool:
+        """Prefer idle physical replicas to destroying a logical key."""
+        spare = []
+        for page in self.pool.free_block_queue.get_all_free_blocks():
+            if page.block_id in excluded or page.block_hash is None:
+                continue
+            key = OffloadKey(page.block_hash)
+            if survivors[key] > 1:
+                survivors[key] -= 1
+                spare.append(page)
+                if len(spare) == n:
+                    break
+        if not spare:
+            return False
+        self._after_blanks(spare)
+        return True
 
     def load(
         self, request: Request, blocks: KVCacheBlocks, restore: LayerRestore
@@ -2161,11 +2196,11 @@ class LayerOffload:
         if not victims and not holes:
             return True
         retiring = {p.block_id for p, _ in victims}
-        survivors = {
+        survivors = Counter(
             OffloadKey(p.block_hash)
             for p in self.pool.blocks
             if p.block_hash is not None and p.block_id not in retiring
-        }
+        )
         displaced = {k: p for p, k in victims if k not in survivors}
         missing = {k: p for k, p in displaced.items() if cache.lookup_end(k) is None}
 
@@ -2174,13 +2209,24 @@ class LayerOffload:
         if missing:
             if any(cache.policy.get(k) is not None for k in missing):
                 return None
+            overflow = (
+                len((cache.ends.keys() | displaced.keys()) - survivors.keys())
+                - cache.cpu._num_chunks
+                - cache.capacity
+            )
+            if overflow > 0 and len(survivors) < survivors.total():
+                excluded = retiring | {
+                    page.block_id for group in hits for page in group
+                }
+                if self._use_duplicates(overflow, excluded, survivors):
+                    return None
             n = min(len(missing), cache.cpu._num_chunks)
             free = cache.make_room(
                 n,
                 ctx,
                 holes,
                 survivors.__contains__,
-                pressure=True,
+                max_evictions=max(0, overflow),
                 retiring=displaced.keys(),
             )
             if free:
@@ -2188,7 +2234,11 @@ class LayerOffload:
                     request.request_id, dict(islice(missing.items(), free)), store=True
                 )
                 return None
-            if self.scheduler.has_pending_push_work() or cache.reading:
+            if (
+                self.scheduler.has_pending_push_work()
+                or cache.reading
+                or cache.cpu._num_evictable_cache_chunks != cache.cpu._num_chunks
+            ):
                 return None
             if restore:
                 cache.counts["restore_no_space"] += 1
@@ -2197,7 +2247,10 @@ class LayerOffload:
             # lower tiers can hold. Only the excess is lost on GPU reuse.
             assert not cache.available and not cache.cpu._get_num_free_chunks()
             assert set(cache.files).issubset(displaced)
-        absent = sorted(key for key in holes if not cache.in_cpu(key))
+        absent = sorted(
+            (key for key in holes if not cache.in_cpu(key)),
+            key=lambda k: (get_offload_group_idx(k), cache.ends[k]),
+        )
         if absent:
             if any(cache.policy.get(key) is not None for key in absent):
                 return None
@@ -2206,7 +2259,7 @@ class LayerOffload:
                 ctx,
                 holes,
                 survivors.__contains__,
-                pressure=False,
+                max_evictions=0,
                 retiring=displaced.keys(),
             )
             if free:

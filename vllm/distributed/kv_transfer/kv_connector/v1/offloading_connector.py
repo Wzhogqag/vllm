@@ -205,8 +205,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return bool(status and status.transfer_jobs)
 
     def has_pending_block_frees(self) -> bool:
-        return (
-            self.scheduler.layers is not None and self.scheduler.has_pending_push_work()
+        return self.scheduler.layers is not None and (
+            bool(self.scheduler.layers.pins)
+            or bool(
+                self._kv_cache_manager and self._kv_cache_manager.waiting_for_layer_io
+            )
         )
 
     def update_state_after_alloc(
