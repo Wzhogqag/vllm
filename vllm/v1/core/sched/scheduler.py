@@ -3,7 +3,7 @@
 import itertools
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -35,7 +35,13 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
+from vllm.v1.core.kv_cache_manager import (
+    KVCacheBlocks,
+    KVCacheManager,
+    LayerAllocation,
+    LayerRestore,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -74,6 +80,29 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+class _TierAdmission:
+    """Preserve prepare's explicit GPU fallback across allocate_slots' None."""
+
+    def __init__(self, allocation: LayerAllocation, retry_gpu: set[Request]):
+        self.allocation = allocation
+        self.retry_gpu = retry_gpu
+
+    def prepare(
+        self,
+        request: Request,
+        count: int,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        restore: LayerRestore | None,
+    ) -> bool | None:
+        admitted = self.allocation.prepare(request, count, hits, restore)
+        if restore is not None and admitted is False:
+            self.retry_gpu.add(request)
+        return admitted
+
+    def committed(self) -> None:
+        self.allocation.committed()
 
 
 class Scheduler(SchedulerInterface):
@@ -319,7 +348,7 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
         self.layer_connector = None
-        self.layer_lookup = None
+        self.layer_lookup: JointBlockLookup | None = None
         self._retry_gpu: set[Request] = set()
         if (
             isinstance(vllm_config.additional_config, dict)
@@ -343,7 +372,7 @@ class Scheduler(SchedulerInterface):
                     "Layer restore requires a supported per-layer connector"
                 )
             self.layer_connector = self.connector
-            self.layer_lookup = self.connector.joint_lookup()
+            self._bind_layer_lookup()
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -435,6 +464,15 @@ class Scheduler(SchedulerInterface):
         # In-flight requests still prefilling (prefill chunks + in-progress
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
+
+    def _bind_layer_lookup(self) -> None:
+        assert self.layer_connector is not None
+        self.layer_lookup = self.layer_connector.joint_lookup()
+        allocation = self.kv_cache_manager.layer_allocation
+        if allocation is not None:
+            self.kv_cache_manager.layer_allocation = _TierAdmission(
+                allocation, self._retry_gpu
+            )
 
     def _mamba_block_aligned_split(
         self,
@@ -1237,8 +1275,13 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
-                    # The request cannot be scheduled.
-                    if restore and not self.kv_cache_manager.waiting_for_layer_io:
+                    # Tiered budget checks precede prepare(). Retry the joint
+                    # lookup next step. Keep the CPU-only connector's fallback.
+                    if (
+                        restore
+                        and self.kv_cache_manager.layer_allocation is None
+                        and not self.kv_cache_manager.waiting_for_layer_io
+                    ):
                         self._retry_gpu.add(request)
 
                     # NOTE: we need to untouch the request from the encode cache

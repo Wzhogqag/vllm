@@ -194,6 +194,16 @@ def test_layer_restore_retry_is_per_request(monkeypatch):
     assert not scheduler._retry_gpu
 
 
+def test_cpu_only_restore_keeps_gpu_fallback_after_budget_rejection(monkeypatch):
+    scheduler, req, _ = _layer_scheduler(monkeypatch)
+    scheduler.add_request(req)
+    with monkeypatch.context() as m:
+        m.setattr(scheduler, "_inflight_prefill_reserved_blocks", lambda: 128)
+        assert not scheduler.schedule().num_scheduled_tokens
+    assert req in scheduler._retry_gpu
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 13}
+
+
 def test_layer_restore_limits_pins_but_allows_local_work(monkeypatch):
     scheduler, a, offload = _layer_scheduler(monkeypatch, 1)
     b = _share_prefix(a, "other")
@@ -6813,7 +6823,7 @@ def tier_scheduler(tmp_path):
         scheduler.kv_cache_config = manager.kv_cache_config
         scheduler.log_stats = False
         connector.bind_kv_cache_manager(manager)
-        scheduler.layer_lookup = connector.joint_lookup()
+        scheduler._bind_layer_lookup()
         scheduler.add_request(req)
         layers = connector.scheduler.layers
         ctx = connector.scheduler._req_status[req.request_id].req_context
@@ -6835,6 +6845,92 @@ def tier_scheduler(tmp_path):
         yield scheduler, req, layers, sources
     finally:
         connector.shutdown()
+
+
+@pytest.mark.parametrize("gate", ["full", "step"])
+def test_tier_restore_rechecks_after_budget_rejection(
+    tier_scheduler, monkeypatch, gate
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+
+    scheduler, first, layers, _ = tier_scheduler
+    second = _share_prefix(first, "second")
+    scheduler.add_request(second)
+    with monkeypatch.context() as m:
+        if gate == "full":
+            assert scheduler.scheduler_reserve_full_isl
+            m.setattr(layers.pool, "get_num_free_blocks", lambda: 0)
+        else:
+            m.setattr(scheduler, "_inflight_prefill_reserved_blocks", lambda: 128)
+        for _ in range(2):
+            step = scheduler.schedule()
+            assert (
+                not step.num_scheduled_tokens and not layers.manager.has_pending_work()
+            )
+            assert not scheduler._retry_gpu and len(scheduler.waiting) == 2
+
+    # Both requests retry the joint lookup and share the same disk promotion.
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    layers.cache.fs.drain_jobs()
+    jobs = scheduler.schedule().kv_connector_metadata.load_jobs
+    assert {job.req_id for job in jobs.values()} == {
+        first.request_id,
+        second.request_id,
+    }
+    assert layers.cache.counts["ssd_read"] == 2
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(
+            finished_recving={job.req_id for job in jobs.values()},
+            kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(jobs, 1)
+            ),
+        )
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {
+        first.request_id: 1,
+        second.request_id: 1,
+    }
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert layers.pool.get_num_free_blocks() == 128
+
+
+def test_tier_restore_rechecks_changed_endpoint(tier_scheduler, monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+
+    scheduler, req, layers, sources = tier_scheduler
+    with monkeypatch.context() as m:
+        m.setattr(scheduler, "_inflight_prefill_reserved_blocks", lambda: 128)
+        assert not scheduler.schedule().num_scheduled_tokens
+    # Lose the Linear checkpoint at 16. The endpoint at 12 still needs a Full page.
+    layers.cache.discard_cpu(next(k for k in sources if k[-1] == 0))
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    layers.cache.fs.drain_jobs()
+    ((jid, job),) = scheduler.schedule().kv_connector_metadata.load_jobs.items()
+    assert req.num_computed_tokens == 12
+    assert tuple(job.dst_spec.group_sizes) == (0, 0, 0, 1)
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(
+            finished_recving={req.request_id},
+            kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                completed_jobs={jid: 1}
+            ),
+        )
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 5}
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert layers.pool.get_num_free_blocks() == 128
+
+
+def test_tier_restore_explicit_gpu_fallback(tier_scheduler, monkeypatch):
+    scheduler, req, layers, _ = tier_scheduler
+    with monkeypatch.context() as m:
+        m.setattr(layers, "prepare", lambda *args: False)
+        assert not scheduler.schedule().num_scheduled_tokens
+    assert req in scheduler._retry_gpu
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 13}
+    assert not scheduler._retry_gpu
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert layers.pool.get_num_free_blocks() == 128
 
 
 @pytest.mark.parametrize("cancel", [False, True])
