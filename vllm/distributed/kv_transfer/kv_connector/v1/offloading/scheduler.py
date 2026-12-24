@@ -2300,6 +2300,6 @@ class LayerOffload:
             else:
                 assert not self.cache.available
                 assert not self.cache.cpu._get_num_free_chunks()
-                counts["last_copy"] += 1
+                self.cache.record_loss(key, gpu=True)
             removed.add(key)
         self.victims = []

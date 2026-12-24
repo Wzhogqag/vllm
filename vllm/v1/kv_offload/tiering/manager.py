@@ -45,6 +45,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -1001,6 +1002,12 @@ class LayerTierCache:
         self.reading: set[OffloadKey] = set()
         self.failed_writes: Counter[OffloadKey] = Counter()
         self.counts: Counter[str] = Counter()
+        # Only the singleton recovery mode orders last copies by model depth.
+        self.depths: tuple[int, ...] | None = None
+        self.lost: OrderedDict[OffloadKey, None] = OrderedDict()
+        self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
+            None
+        )
         owner.layers = self
 
     @property
@@ -1037,6 +1044,7 @@ class LayerTierCache:
         for key in list(self.files):
             self.discard_file(key)
         self.ends.clear()
+        self.lost.clear()
         self.failed_writes.clear()
         self.counts.clear()
 
@@ -1072,6 +1080,7 @@ class LayerTierCache:
                 # Native fs stops at the first bad row. Untouched suffix rows
                 # are still valid files, with no allocated primary slot.
                 bad = list(job.keys)[len(loaded)]
+                self.lost.pop(bad, None)
                 self.discard_file(bad)
                 self.counts["read_failed"] += 1
             return
@@ -1087,6 +1096,17 @@ class LayerTierCache:
                 Path(self.fs.file_mapper.get_file_name(key)).unlink(missing_ok=True)
             self.failed_writes.update(job.keys)
             self.counts["write_failed"] += len(job.keys)
+
+    def record_loss(self, key: OffloadKey, *, gpu: bool = False) -> None:
+        """Only an actual capacity loss can justify partial recomputation."""
+        self.counts["last_copy"] += 1
+        self.counts["gpu_last_copy" if gpu else "ssd_last_copy"] += 1
+        if self.depths is not None:
+            self.lost[key] = None
+            self.lost.move_to_end(key)
+            # A stale or forgotten hint can only cause a normal cache miss.
+            if len(self.lost) > 4 * (self.capacity + self.cpu._num_chunks):
+                self.lost.popitem(last=False)
 
     def make_room(
         self,
@@ -1142,14 +1162,28 @@ class LayerTierCache:
         ):
             # Do not erase a disk-only target of this restore, or any file
             # which is still needed to back a GPU victim of this allocation.
-            for key in list(self.files):
-                if key not in protected and key not in retiring:
-                    if self.failed_writes:
-                        raise OSError("Previous SSD write failed, CPU retained")
-                    self.discard_file(key)
-                    self.counts["last_copy"] += 1
-                    if self.available == min(max_evictions, len(candidates)):
-                        break
+            eligible = [
+                k for k in self.files if k not in protected and k not in retiring
+            ]
+            limit = min(max_evictions, len(candidates))
+            selected = eligible[:limit]
+            changed = 0
+            if self.depths is not None and len(eligible) > limit:
+                depths = self.depths
+                # Stable sorting preserves the fs completion LRU within a layer.
+                ordered = sorted(
+                    eligible, key=lambda k: depths[get_offload_group_idx(k)]
+                )
+                chosen = ordered[:limit]
+                changed = len(set(chosen).difference(selected))
+                selected = chosen
+            if selected and self.failed_writes:
+                raise OSError("Previous SSD write failed, CPU retained")
+            for key in selected:
+                self.discard_file(key)
+                self.record_loss(key)
+            if selected and self.eviction_callback is not None:
+                self.eviction_callback(selected, len(eligible), changed)
 
         spill = candidates[: self.available]
         if spill:

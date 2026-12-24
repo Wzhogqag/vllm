@@ -187,7 +187,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def joint_lookup(self) -> JointBlockLookup:
         manager = self._kv_cache_manager
-        assert manager is not None and manager.kv_cache_config.hybrid_per_layer
+        assert manager is not None
+        assert manager.kv_cache_config.hybrid_per_layer or (
+            self._vllm_config.additional_config.get("hybrid_group_restore") is True
+        )
         assert self.scheduler.layers is None
         transfer = self._vllm_config.kv_transfer_config
         assert transfer is not None

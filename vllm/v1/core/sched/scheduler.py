@@ -350,9 +350,17 @@ class Scheduler(SchedulerInterface):
         self.layer_connector = None
         self.layer_lookup: JointBlockLookup | None = None
         self._retry_gpu: set[Request] = set()
-        if (
-            isinstance(vllm_config.additional_config, dict)
-            and vllm_config.additional_config.get("hybrid_layer_restore") is True
+        from vllm.v1.core.layerwise_recovery import (
+            LayerwiseCacheRecovery,
+            recovery_enabled,
+            validate_recovery_config,
+        )
+
+        self.layerwise_recovery: LayerwiseCacheRecovery | None = None
+        opts = vllm_config.additional_config
+        grouped = isinstance(opts, dict) and opts.get("hybrid_group_restore") is True
+        if grouped or (
+            isinstance(opts, dict) and opts.get("hybrid_layer_restore") is True
         ):
             from vllm.distributed.kv_transfer.kv_connector.v1 import (
                 offloading_connector as native,
@@ -366,13 +374,26 @@ class Scheduler(SchedulerInterface):
                     self.connector,
                     (simple_cpu.SimpleCPUOffloadConnector, native.OffloadingConnector),
                 )
-                or not kv_cache_config.hybrid_per_layer
-            ):
-                raise ValueError(
-                    "Layer restore requires a supported per-layer connector"
+                or kv_cache_config.hybrid_per_layer == grouped
+                or (
+                    grouped
+                    and not isinstance(self.connector, native.OffloadingConnector)
                 )
+            ):
+                raise ValueError("Unsupported connector or grouping for tiered restore")
             self.layer_connector = self.connector
             self._bind_layer_lookup()
+
+        if recovery_enabled(vllm_config):
+            validate_recovery_config(vllm_config, kv_cache_config)
+            assert self.layer_lookup is not None
+            assert isinstance(self.layer_connector, native.OffloadingConnector)
+            self.layerwise_recovery = LayerwiseCacheRecovery(
+                self.kv_cache_manager,
+                self.layer_lookup,
+                self.layer_connector.scheduler.layers,
+                self.max_num_scheduled_tokens,
+            )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -624,6 +645,20 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        recovery = self.layerwise_recovery
+        if recovery is not None and recovery.active is not None:
+            # The lease owns a waiting request, independent of normal request
+            # counters. Poll its DMA or run exactly one fenced prefill chunk.
+            output = recovery.schedule()
+            output.finished_req_ids, self.finished_req_ids = (
+                self.finished_req_ids,
+                set(),
+            )
+            assert self.connector is not None
+            output.kv_connector_metadata = self._build_kv_connector_meta(
+                self.connector, output
+            )
+            return output
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1003,6 +1038,27 @@ class Scheduler(SchedulerInterface):
                             ) = self.kv_cache_manager.get_joint_blocks(
                                 request, self.layer_lookup
                             )
+                            if (
+                                recovery is not None
+                                and request.status == RequestStatus.WAITING
+                                and recovery.prepare(
+                                    request,
+                                    restore.tokens
+                                    if restore
+                                    else num_new_local_computed_tokens,
+                                    reserved=self._inflight_prefill_reserved_blocks()
+                                    + (
+                                        self.kv_cache_manager.watermark_blocks
+                                        if self.running
+                                        else 0
+                                    ),
+                                )
+                            ):
+                                # Drain any work already scheduled, including
+                                # pressure backups. No followers can reuse the
+                                # reserved destinations during repair.
+                                self.kv_cache_manager.waiting_for_layer_io = True
+                                break
                             if restore:
                                 # Loads hold pages without occupying a running slot.
                                 # Bound reservations while allowing local work past.
@@ -1996,6 +2052,15 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if scheduler_output.layerwise_recovery_end_layer is not None:
+            assert self.layerwise_recovery is not None
+            receipts = model_runner_output.kv_connector_output
+            if receipts is not None:
+                if receipts.failed_recving or receipts.invalid_block_ids:
+                    raise RuntimeError("Transfer failed during isolated recovery")
+                self._update_from_kv_xfer_finished(receipts)
+            self.layerwise_recovery.complete(scheduler_output, model_runner_output)
+            return {}
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -2684,6 +2749,8 @@ class Scheduler(SchedulerInterface):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
 
+        if self.layerwise_recovery is not None:
+            self.layerwise_recovery.forget(request.request_id)
         self._inflight_prefills.discard(request)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -2816,6 +2883,8 @@ class Scheduler(SchedulerInterface):
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
+        if self.layerwise_recovery is not None and self.layerwise_recovery.active:
+            return False
         if reset_running_requests:
             # For logging.
             timestamp = time.monotonic()
@@ -2849,6 +2918,8 @@ class Scheduler(SchedulerInterface):
         return reset_successful
 
     def reset_connector_cache(self) -> bool:
+        if self.layerwise_recovery is not None and self.layerwise_recovery.active:
+            return False
         if self.connector is None:
             # No connector attached -> nothing to reset, treat as success so
             # callers that unconditionally request a connector reset (e.g. as
@@ -2937,6 +3008,10 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.layerwise_recovery is not None and self.layerwise_recovery.active:
+            self.layerwise_recovery.forget(
+                self.layerwise_recovery.active.request.request_id
+            )
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
@@ -3136,6 +3211,10 @@ class Scheduler(SchedulerInterface):
 
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
+            if self.layerwise_recovery is not None and self.layerwise_recovery.received(
+                req_id, kv_connector_output
+            ):
+                continue
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
             req = self.requests[req_id]

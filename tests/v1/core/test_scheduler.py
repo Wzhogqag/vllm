@@ -7092,3 +7092,107 @@ def test_tier_reclaim_spare_gpu_copy_before_last_file(tier_scheduler):
     assert reused is pages[-2] and not cache.counts["last_copy"]
     assert cache.counts["gpu_duplicate"] == 1
     pool.free_blocks([reused])
+
+
+@pytest.mark.parametrize(
+    "outcome", ["publish", "cancel_dma", "cancel", "fault", "stale"]
+)
+def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, sources = tier_scheduler
+    manager, pool = scheduler.kv_cache_manager, layers.pool
+    recovery = LayerwiseCacheRecovery(manager, scheduler.layer_lookup, layers, 4)
+    scheduler.layerwise_recovery = recovery
+    cache = layers.cache
+    lost = next(k for k in sources if k[-1] == 0)
+    cache.discard_cpu(lost)
+    # Unpublished, failed or still in-flight data must not be "repaired".
+    assert not recovery.prepare(req, 4)
+    cache.record_loss(lost)
+    cache.reading.add(lost)
+    assert not recovery.prepare(req, 4)
+    cache.reading.clear()
+    assert not recovery.prepare(req, 4, reserved=124)
+    assert pool.get_num_free_blocks() == 128
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    cache.fs.drain_jobs()
+    jobs = scheduler.schedule().kv_connector_metadata.load_jobs
+    assert cache.counts["ssd_read"] == 2
+    lease = recovery.active
+    assert lease is not None and lease.receiving
+    assert lease.end_layer == 1 and lease.low_count == 2
+    assert lease.num_tokens == 16
+    a, b, c, d = lease.destinations[0]
+    assert a is c and b is d and a is not b
+    assert not scheduler.reset_prefix_cache(reset_connector=True)
+    assert not scheduler.schedule().num_scheduled_tokens
+    (jid,) = jobs
+    assert tuple(jobs[jid].dst_spec.group_sizes) == (0, 0, 0, 2)
+    if outcome == "cancel_dma":
+        scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+        assert recovery.active and pool.get_num_free_blocks() < 128
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(
+            finished_recving={req.request_id},
+            kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                completed_jobs={jid: 1}
+            ),
+        )
+    )
+    if outcome != "cancel_dma":
+        for i in range(4):
+            out = scheduler.schedule()
+            assert out.layerwise_recovery_end_layer == 1
+            assert out.layerwise_recovery_last_chunk == (i == 3)
+            assert out.num_scheduled_tokens == {req.request_id: 4}
+            assert not req.num_computed_tokens
+            assert not pool.get_cached_block(req.block_hashes[3], [0])
+            ack = ModelRunnerOutput(req_ids=[], req_id_to_index={})
+            with pytest.raises(RuntimeError, match="fence"):
+                scheduler.update_from_output(out, ack)
+            assert lease.in_flight and lease.computed == 4 * i
+            ack.layerwise_recovery_completed = req.request_id
+            if outcome == "cancel" and i == 1:
+                scheduler.finish_requests(
+                    req.request_id, RequestStatus.FINISHED_ABORTED
+                )
+            if outcome == "fault" and i == 1:
+                ack.layerwise_recovery_error = "kernel"
+            if outcome == "stale" and i == 3:
+                req.block_hashes[0] = b"stale"
+            assert scheduler.update_from_output(out, ack) == {}
+            if not recovery.active:
+                break
+    assert not recovery.active and not layers.scheduler.has_pending_push_work()
+    assert pool.get_num_free_blocks() == 128
+    if outcome == "publish":
+        assert recovery.stats["repair_layer_tokens"] == 16
+        assert recovery.stats["repairs_published"] == 1
+        assert lost not in cache.lost
+        assert pool.get_cached_block(req.block_hashes[3], [0]) == [d]
+        assert a.block_hash is None
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+    else:
+        assert lost in cache.lost and not recovery.stats["repairs_published"]
+        assert all(b.block_hash is None for b in lease.allocated)
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not recovery.attempted and pool.get_num_free_blocks() == 128
+
+
+def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, sources = tier_scheduler
+    recovery = LayerwiseCacheRecovery(
+        scheduler.kv_cache_manager, scheduler.layer_lookup, layers, 4
+    )
+    cache = layers.cache
+    lost = next(k for k in sources if k[-1] == 3 and cache.ends[k] == 8)
+    cache.discard_file(lost)
+    cache.record_loss(lost)
+    assert not recovery.prepare(req, 4)
+    assert not layers.scheduler.has_pending_push_work()
+    assert layers.pool.get_num_free_blocks() == 128
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)

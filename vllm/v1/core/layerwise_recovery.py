@@ -1,0 +1,516 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Opt-in, serialized prefix-layer repair for singleton Qwen hybrid caches."""
+
+import re
+import time
+from collections import Counter
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_manager import LayerRestore
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, make_block_hash_with_group_id
+from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_offload.base import OffloadKey
+from vllm.v1.request import Request
+
+logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        LayerOffload,
+    )
+    from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+
+def layer_number(name: str) -> int:
+    match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", name)
+    if match is None:
+        raise ValueError(f"Layerwise recovery requires indexed layers: {name}")
+    return int(match[1])
+
+
+def recovery_enabled(config: "VllmConfig") -> bool:
+    additional = config.additional_config
+    value = (
+        additional.get("layerwise_cache_recovery", False)
+        if isinstance(additional, dict)
+        else False
+    )
+    if not isinstance(value, bool):
+        raise ValueError("layerwise_cache_recovery must be a boolean")
+    return value
+
+
+def validate_recovery_config(config: "VllmConfig", kv: KVCacheConfig) -> None:
+    """Reject execution modes outside the first serving implementation."""
+    cache, parallel = config.cache_config, config.parallel_config
+    requirements = {
+        "per_layer grouping": kv.hybrid_per_layer,
+        "prefix caching": cache.enable_prefix_caching,
+        "align Mamba cache": cache.mamba_cache_mode == "align",
+        "latest-boundary retention": cache.prefix_cache_retention_interval == 0,
+        "V2 runner": config.use_v2_model_runner,
+        "eager execution": config.model_config.enforce_eager,
+        "dense Qwen3.5-compatible architecture": (
+            config.model_config.hf_text_config.model_type == "qwen3_5_text"
+        ),
+        "TP1/PP1/DP1/DCP1/PCP1": all(
+            getattr(parallel, name) == 1
+            for name in (
+                "tensor_parallel_size",
+                "pipeline_parallel_size",
+                "data_parallel_size",
+                "decode_context_parallel_size",
+                "prefill_context_parallel_size",
+            )
+        ),
+        "synchronous scheduling": not config.scheduler_config.async_scheduling,
+        "FCFS scheduling": config.scheduler_config.policy == "fcfs",
+        "no DBO": not parallel.enable_dbo,
+        "no speculative decoding": config.speculative_config is None,
+        "bounded tiered transfer": (
+            config.kv_transfer_config is not None
+            and config.kv_transfer_config.kv_connector == "OffloadingConnector"
+            and config.additional_config.get("hybrid_layer_restore") is True
+            and config.ec_transfer_config is None
+        ),
+        "no LoRA": config.lora_config is None,
+        "no RecoverSSM": not cache.use_kda_recoverssm,
+        "no fine-grained Mamba hash hits": (
+            not cache.enable_mamba_fine_grained_prefix_cache
+        ),
+    }
+    failed = [name for name, valid in requirements.items() if not valid]
+    if failed:
+        raise ValueError("Layerwise cache recovery requires " + ", ".join(failed))
+    layers = []
+    for group in kv.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if (
+            len(group.layer_names) != 1
+            or type(spec) not in (FullAttentionSpec, MambaSpec)
+            or group.host_resident
+            or group.is_eagle_group
+            or (isinstance(spec, MambaSpec) and spec.num_speculative_blocks != 0)
+        ):
+            raise ValueError("Layerwise recovery requires singleton Full/GDN groups")
+        layers.append(layer_number(group.layer_names[0]))
+    if sorted(layers) != list(
+        range(config.model_config.hf_text_config.num_hidden_layers)
+    ):
+        raise ValueError(
+            "Layerwise recovery requires complete contiguous layer coverage"
+        )
+    if len({g.kv_cache_spec.block_size for g in kv.kv_cache_groups}) != 1:
+        raise ValueError("Layerwise recovery requires a common aligned block size")
+
+
+@dataclass
+class RepairLease:
+    request: Request
+    end_layer: int
+    num_tokens: int
+    destinations: tuple[list[KVCacheBlock], ...]
+    retained: list[KVCacheBlock]
+    allocated: list[KVCacheBlock]
+    low_count: int
+    hashes: tuple[bytes, ...]
+    receiving: bool
+    computed: int = 0
+    in_flight: bool = False
+    cancelled: bool = False
+
+
+class LayerwiseCacheRecovery:
+    """Own private cache rows during serialized, fence-acknowledged recovery.
+
+    First promote and pin the high layers. Never change the real request's
+    counters or reuse an existing row as a destination for recomputation.
+    Only publish after all upper loads and all lower forwards complete.
+    """
+
+    def __init__(
+        self,
+        manager: "KVCacheManager",
+        lookup: "JointBlockLookup",
+        layers: "LayerOffload",
+        max_chunk_tokens: int,
+    ):
+        self.manager = manager
+        self.pool = manager.block_pool
+        self.lookup = lookup
+        self.layers = layers
+        self.groups = manager.kv_cache_config.kv_cache_groups
+        self.block_size = self.pool.hash_block_size
+        if any(g.kv_cache_spec.block_size != self.block_size for g in self.groups):
+            raise ValueError("Recovery requires matching hash geometry")
+        self.max_chunk_tokens = max_chunk_tokens // self.block_size * self.block_size
+        if not self.max_chunk_tokens:
+            raise ValueError("Recovery requires at least one aligned block per step")
+        self.depths = tuple(layer_number(g.layer_names[0]) for g in self.groups)
+        self.layers.cache.depths = self.depths
+        self.linear = {
+            i
+            for i, g in enumerate(self.groups)
+            if isinstance(g.kv_cache_spec, MambaSpec)
+        }
+        self.anchor = max(self.linear, key=self.depths.__getitem__)
+        self.active: RepairLease | None = None
+        self.attempted: set[str] = set()
+        self.audit_callback = None
+        self.stats: Counter[str] = Counter()
+
+    def emit(self, event: str, **data) -> None:
+        if self.audit_callback is not None:
+            self.audit_callback({"event": event, **data})
+
+    def _candidate(self, request: Request, common: int):
+        """Search aligned endpoints. Absence alone never proves eviction."""
+        cache = self.layers.cache
+        hashes = request.block_hashes
+        bound = min((request.num_tokens - 1) // self.block_size, len(hashes))
+        for cols in range(bound, common // self.block_size, -1):
+            # Most aligned columns never held an exact recurrent checkpoint.
+            key = make_block_hash_with_group_id(hashes[cols - 1], self.anchor)
+            if OffloadKey(key) not in cache.lost and not self.lookup.get_cached_block(
+                hashes[cols - 1], [self.anchor]
+            ):
+                continue
+            missing: set[int] = set()
+            local: list[dict[int, KVCacheBlock]] = [{} for _ in self.groups]
+            external: dict[int, dict[int, KVCacheBlock]] = {}
+            for gid, depth in enumerate(self.depths):
+                indices = (cols - 1,) if gid in self.linear else range(cols)
+                for col in indices:
+                    found = self.lookup.get_cached_block(hashes[col], [gid])
+                    if not found:
+                        k = OffloadKey(make_block_hash_with_group_id(hashes[col], gid))
+                        if (
+                            k not in cache.lost
+                            or k in cache.reading
+                            or k in cache.writing
+                            or cache.policy.get(k) is not None
+                            or depth == len(self.groups) - 1
+                        ):
+                            break
+                        missing.add(depth)
+                    else:
+                        page = found[0]
+                        if page.block_hash_num_tokens != (col + 1) * self.block_size:
+                            break
+                        if page.pool is self.pool:
+                            local[gid][col] = page
+                        else:
+                            external.setdefault(gid, {})[col] = page
+                else:
+                    continue
+                break
+            else:
+                if missing:
+                    return cols, sorted(missing), local, external
+        return None
+
+    def prepare(self, request: Request, common: int, reserved: int = 0) -> bool:
+        """True holds the waiting queue for a retry or an isolated repair."""
+        assert self.active is None
+        if (
+            not self.layers.cache.lost
+            or request.request_id in self.attempted
+            or request.num_computed_tokens
+            or request.num_preemptions
+            or request.mm_features
+            or request.prompt_embeds is not None
+            or request.prompt_token_ids is None
+            or common + self.block_size >= request.num_tokens
+            or not self.manager.prefix_cache_lookup_enabled(request)
+        ):
+            return False
+        # Conservative full-sequence bound, including every high transfer,
+        # private low row, and both the input and output recurrent states.
+        full = len(self.groups) - len(self.linear)
+        budget = cdiv(request.num_tokens, self.block_size) * full + 2 * len(self.linear)
+        if budget + reserved > self.pool.get_num_free_blocks():
+            self.stats["budget_skips"] += 1
+            return False
+        started = time.perf_counter_ns()
+        try:
+            candidate = self._candidate(request, common)
+            if candidate is None:
+                return False
+            cols, missing, local, external = candidate
+            end = missing[-1] + 1
+            length = cols * self.block_size
+            chunk_cols = self.max_chunk_tokens // self.block_size
+            steps = cdiv(cols, chunk_cols)
+            low = 0
+            for gid, depth in enumerate(self.depths):
+                if depth < end:
+                    local[gid].clear()
+                    external.pop(gid, None)
+                    low += min(2, steps) if gid in self.linear else cols
+            hits = tuple(list(pages.values()) for pages in local)
+            retained = [b for group in hits for b in group]
+            restore = LayerRestore(length, external) if external else None
+            required = low + sum(map(len, external.values()))
+            count = required + sum(p.ref_cnt == 0 for p in retained)
+            assert count <= budget
+            ready = self.layers.prepare(request, count, hits, restore)
+            if ready is None:
+                self.stats["tier_retries"] += 1
+                return True
+            if not ready:
+                self.stats["restore_fallbacks"] += 1
+                return False
+            self.pool.touch(retained)
+            allocated = []
+            try:
+                allocated = self.pool.get_new_blocks(required)
+                self.layers.committed()
+                rows = tuple([self.pool.null_block] * cols for _ in self.groups)
+                pages = iter(allocated)
+                for gid, depth in enumerate(self.depths):
+                    if depth >= end:
+                        for col, page in local[gid].items():
+                            rows[gid][col] = page
+                    elif gid in self.linear:
+                        # The previous chunk is fenced before reuse. Only the
+                        # immediately preceding endpoint can be a source.
+                        pair = [next(pages) for _ in range(min(2, steps))]
+                        for i in range(steps):
+                            col = min((i + 1) * chunk_cols, cols) - 1
+                            rows[gid][col] = pair[i % 2]
+                    else:
+                        rows[gid][:] = [next(pages) for _ in range(cols)]
+                for gid, group in external.items():
+                    for col in group:
+                        rows[gid][col] = next(pages)
+                assert next(pages, None) is None
+                lease = RepairLease(
+                    request,
+                    end,
+                    length,
+                    rows,
+                    retained,
+                    allocated,
+                    low,
+                    tuple(request.block_hashes[:cols]),
+                    restore is not None,
+                )
+            except BaseException:
+                self.pool.free_blocks(allocated)
+                self.pool.free_blocks(retained)
+                raise
+            self.active = lease
+            self.attempted.add(request.request_id)
+            if restore is not None:
+                self.layers.load(
+                    request, self.manager.create_kv_cache_blocks(rows), restore
+                )
+            self.stats["repairs_started"] += 1
+            self.stats["external_pages"] += required - low
+            self.emit(
+                "repair_plan",
+                request=request.request_id,
+                boundary=length,
+                native_common=common,
+                end_layer=end,
+                missing_layers=missing,
+                retained=len(retained),
+                external=required - low,
+                private=low,
+                chunks=steps,
+            )
+            return True
+        finally:
+            self.stats["plan_ns"] += time.perf_counter_ns() - started
+
+    def received(self, rid: str, receipts: "KVConnectorOutput") -> bool:
+        lease = self.active
+        if lease is None or not lease.receiving or lease.request.request_id != rid:
+            return False
+        if receipts.invalid_block_ids or rid in (receipts.failed_recving or ()):
+            raise RuntimeError("Invalid high-layer recovery transfer")
+        if self.layers.scheduler._req_status.get(rid) and (
+            self.layers.scheduler._req_status[rid].transfer_jobs
+        ):
+            raise RuntimeError("High-layer DMA is not complete")
+        lease.receiving = False
+        if lease.cancelled:
+            self._release(published=False)
+        return True
+
+    def schedule(self) -> SchedulerOutput:
+        lease = self.active
+        assert lease is not None and (not lease.cancelled or lease.receiving)
+        if lease.receiving:
+            return SchedulerOutput.make_empty()
+        if lease.in_flight:
+            raise RuntimeError("Only one recovery chunk may be in flight")
+        count = min(self.max_chunk_tokens, lease.num_tokens - lease.computed)
+        output = SchedulerOutput.make_empty()
+        rid = lease.request.request_id
+        output.num_scheduled_tokens = {rid: count}
+        output.total_num_scheduled_tokens = count
+        output.num_common_prefix_blocks = [0] * len(self.groups)
+        output.layerwise_recovery_end_layer = lease.end_layer
+        output.layerwise_recovery_last_chunk = (
+            lease.computed + count == lease.num_tokens
+        )
+        ids = tuple(
+            [b.block_id for b in group]
+            if self.depths[gid] < lease.end_layer
+            else [self.pool.null_block.block_id] * len(group)
+            for gid, group in enumerate(lease.destinations)
+        )
+        if lease.computed == 0:
+            output.scheduled_new_reqs = [
+                NewRequestData.from_request(
+                    lease.request,
+                    ids,
+                    prefill_token_ids=list(lease.request.all_token_ids),
+                )
+            ]
+            if self.manager.kv_cache_config.needs_kv_cache_zeroing:
+                output.new_block_ids_to_zero = [
+                    b.block_id for b in lease.allocated[: lease.low_count]
+                ]
+        else:
+            output.scheduled_cached_reqs = CachedRequestData(
+                req_ids=[rid],
+                resumed_req_ids=set(),
+                new_token_ids=[],
+                all_token_ids={},
+                new_block_ids=[None],
+                num_computed_tokens=[lease.computed],
+                num_output_tokens=[0],
+            )
+        lease.in_flight = True
+        return output
+
+    def complete(self, output: SchedulerOutput, result: "ModelRunnerOutput") -> None:
+        lease = self.active
+        if lease is None or not lease.in_flight:
+            raise RuntimeError("Unexpected layerwise repair completion")
+        if result.layerwise_recovery_completed != lease.request.request_id:
+            # No fence acknowledgement: keep all pages quarantined.
+            raise RuntimeError("Missing layerwise repair GPU fence acknowledgement")
+        count = min(self.max_chunk_tokens, lease.num_tokens - lease.computed)
+        if (
+            output.num_scheduled_tokens != {lease.request.request_id: count}
+            or output.layerwise_recovery_end_layer != lease.end_layer
+            or result.sampled_token_ids
+        ):
+            raise RuntimeError("Inconsistent layerwise repair completion")
+        lease.in_flight = False
+        self.stats["repair_attempted_subbatches"] += 1
+        self.stats["repair_attempted_layer_tokens"] += count * lease.end_layer
+        for name, value in (result.layerwise_recovery_timings or {}).items():
+            self.stats[name] += value
+        if lease.cancelled or result.layerwise_recovery_error is not None:
+            self.stats["cancelled" if lease.cancelled else "compute_fallbacks"] += 1
+            if result.layerwise_recovery_error is not None:
+                logger.warning(
+                    "Layerwise repair failed for %s; native recompute fallback: %s",
+                    lease.request.request_id,
+                    result.layerwise_recovery_error,
+                )
+            self._release(published=False)
+            return
+        lease.computed += count
+        self.stats["repair_layer_tokens"] += count * lease.end_layer
+        self.stats["skipped_upper_layer_tokens"] += count * (
+            len(self.groups) - lease.end_layer
+        )
+        self.stats["repair_subbatches"] += 1
+        if lease.computed < lease.num_tokens:
+            return
+        started = time.perf_counter_ns()
+        try:
+            self._publish(lease)
+        except Exception:
+            self.stats["publication_fallbacks"] += 1
+            self._release(published=False)
+            logger.exception("Recovery publication rolled back")
+        else:
+            self.stats["repairs_published"] += 1
+            self.emit(
+                "repair_publish",
+                request=lease.request.request_id,
+                boundary=lease.num_tokens,
+                end_layer=lease.end_layer,
+            )
+            self._release(published=True)
+        finally:
+            self.stats["publish_ns"] += time.perf_counter_ns() - started
+
+    def _publish(self, lease: RepairLease) -> None:
+        cols = len(lease.hashes)
+        if lease.receiving or tuple(lease.request.block_hashes[:cols]) != lease.hashes:
+            raise RuntimeError("Recovery hashes changed before publication")
+        masks = []
+        for gid, row in enumerate(lease.destinations):
+            mask = [False] * cols
+            for col in (cols - 1,) if gid in self.linear else range(cols):
+                block = row[col]
+                key = make_block_hash_with_group_id(
+                    lease.request.block_hashes[col], gid
+                )
+                if block.is_null or not block.ref_cnt:
+                    raise RuntimeError("Recovery page no longer pinned")
+                if block.block_hash is not None:
+                    if (
+                        block.block_hash != key
+                        or block.block_hash_num_tokens != (col + 1) * self.block_size
+                    ):
+                        raise RuntimeError("Retained prefix changed before publication")
+                else:
+                    # Do not replace a shared GPU page. The recomputed copy
+                    # was only needed to produce the next layer's inputs.
+                    mask[col] = (
+                        self.pool.cached_block_hash_to_block.get_one_block(key) is None
+                    )
+            masks.append(mask)
+        for gid, mask in enumerate(masks):
+            if any(mask):
+                self.pool.cache_full_blocks(
+                    lease.request,
+                    lease.destinations[gid],
+                    0,
+                    cols,
+                    self.block_size,
+                    gid,
+                    block_mask=mask,
+                )
+        for gid, mask in enumerate(masks):
+            for col, inserted in enumerate(mask):
+                if inserted:
+                    key = lease.destinations[gid][col].block_hash
+                    assert key is not None
+                    self.layers.cache.lost.pop(OffloadKey(key), None)
+
+    def _release(self, *, published: bool) -> None:
+        lease = self.active
+        assert lease is not None and not lease.in_flight and not lease.receiving
+        if not published:
+            self.pool.evict_blocks({b.block_id for b in lease.allocated})
+        # Use the same fresh joint lookup and admission as every other
+        # request. A refused admission cannot deadlock on its own pins.
+        self.pool.free_blocks(lease.allocated)
+        self.pool.free_blocks(lease.retained)
+        self.active = None
+
+    def forget(self, request_id: str) -> None:
+        self.attempted.discard(request_id)
+        lease = self.active
+        if lease is not None and lease.request.request_id == request_id:
+            lease.cancelled = True
+            if not lease.in_flight and not lease.receiving:
+                self.stats["cancelled"] += 1
+                self._release(published=False)

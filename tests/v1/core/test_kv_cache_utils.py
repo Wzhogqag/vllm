@@ -4370,3 +4370,58 @@ def test_deepseek_v4_annotation_requires_model_type():
     )
 
     assert not any(g.is_eagle_group for g in groups)
+
+
+def test_hybrid_group_restore_preserves_native_capacity(layer_config):
+    cfg = layer_config
+    cfg.kv_events_config = None
+    cfg.scheduler_config.async_scheduling = False
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "blocks_per_chunk": 1,
+            "hybrid_ssd_bytes": 36_000_000_000,
+            "secondary_tiers": [{"type": "fs"}],
+        },
+    )
+    full = FullAttentionSpec(
+        block_size=784, num_kv_heads=4, head_size=256, dtype=torch.bfloat16
+    )
+    linear = MambaSpec(
+        block_size=784,
+        shapes=((16, 3), (1, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+    )
+    specs = {
+        f"model.layers.{i}.attn": full if i % 4 == 3 else linear for i in range(64)
+    }
+    cfg.additional_config = {"hybrid_group_restore": True}
+    cfg.cache_config.num_gpu_blocks_override = 233
+    native = get_kv_cache_groups(cfg, specs)
+    cfg_native = kv_cache_utils.get_kv_cache_config_from_groups(
+        cfg, native, 12_000_000_000
+    )
+    assert len(native) == 4 and all(len(g.layer_names) == 16 for g in native)
+    assert not cfg_native.hybrid_per_layer
+    cfg.additional_config["hybrid_per_layer"] = True
+    with pytest.raises(ValueError, match="native grouping"):
+        get_kv_cache_groups(cfg, specs)
+    cfg.additional_config = dict(
+        hybrid_per_layer=True, hybrid_layer_restore=True, layerwise_cache_recovery=True
+    )
+    cfg.cache_config.num_gpu_blocks_override = 3713
+    singleton = get_kv_cache_groups(cfg, specs)
+    cfg_singleton = kv_cache_utils.get_kv_cache_config_from_groups(
+        cfg, singleton, 12_000_000_000
+    )
+    assert len(singleton) == 64 and cfg_singleton.hybrid_per_layer
+    assert full.page_size_bytes == 3211264
+    for config in (cfg_native, cfg_singleton):
+        # All group views alias the same backing allocation from byte zero.
+        (size,) = {t.size for t in config.kv_cache_tensors}
+        assert (config.num_blocks - 1) * (size // config.num_blocks) == 11368 << 20

@@ -1178,3 +1178,59 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+@pytest.mark.parametrize("missing,end", [({3}, 4), ({0, 1, 2, 3}, 4), ({0, 6}, 7)])
+def test_repair_multichunk_permuted_groups(missing, end):
+    from types import SimpleNamespace
+
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    order = [7, 0, 4, 2, 3, 6, 1, 5]
+    manager = _layer_manager(True, order=order)
+    pool = manager.block_pool
+    req = Request("recover", list(range(29)), SamplingParams(max_tokens=2), None)
+    req.block_hashes = [BlockHash(bytes([i]) * 32) for i in range(7)]
+    cache = SimpleNamespace(
+        reading=set(),
+        writing=set(),
+        policy={},
+        lost={},
+    )
+    layers = SimpleNamespace(
+        cache=cache,
+        prepare=lambda *args: True,
+        committed=lambda: None,
+    )
+    lookup = JointBlockLookup(pool, None, lambda _: None)
+    recovery = LayerwiseCacheRecovery(manager, lookup, layers, 8)
+    assert cache.depths == tuple(order)
+    shared = []
+    for gid, depth in enumerate(order):
+        for col in range(7) if depth % 4 == 3 else (6,):
+            key = make_block_hash_with_group_id(req.block_hashes[col], gid)
+            if depth in missing and (col == 6 or col == 1):
+                cache.lost[key] = None
+                continue
+            (b,) = pool.get_new_blocks(1)
+            pool._insert_block_hash(key, b, (col + 1) * 4)
+            shared.append((key, b))
+    assert recovery.prepare(req, 0)
+    assert recovery.active.end_layer == end
+    for n in [8, 8, 8, 4]:
+        work = recovery.schedule()
+        assert work.total_num_scheduled_tokens == n
+        assert work.layerwise_recovery_end_layer == end
+        recovery.complete(
+            work,
+            ModelRunnerOutput(
+                req_ids=[], req_id_to_index={}, layerwise_recovery_completed="recover"
+            ),
+        )
+    assert not recovery.active and not cache.lost
+    assert all(b.ref_cnt == 1 and b.block_hash == k for k, b in shared)
+    pool.free_blocks([b for _, b in shared])
+    assert pool.get_num_free_blocks() == 128
+    assert manager.get_joint_blocks(req, lookup)[1] == 28
+    assert recovery.stats["repair_layer_tokens"] == 28 * end

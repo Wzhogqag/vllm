@@ -1112,3 +1112,54 @@ def test_layer_files_pressure_needs_no_reclaimable_duplicate(layer_files):
     assert make_room() == 1
     assert cache.counts["cpu_to_ssd"] == 4 and cache.counts["last_copy"] == 1
     assert cache.available == 0
+
+
+@pytest.mark.parametrize(
+    "depths,protect,retire,expected",
+    [
+        (None, (), (), 0),
+        ((6, 1), (), (), 1),
+        ((6, 1), (1,), (), 2),
+        ((6, 1), (1,), (2,), 0),
+        ((6, 1), (0, 1), (2,), None),
+    ],
+)
+def test_last_copy_stable_layer_order(layer_files, depths, protect, retire, expected):
+    cache, original = layer_files
+    cache.depths = depths
+    manager = cache.owner
+    for k in original:
+        cache.discard_cpu(k)
+    keys = [make_offload_key(bytes([n + 1]) * 8, int(n != 0)) for n in range(3)]
+    cache.ends.update(dict.fromkeys(keys, 16))
+    manager.prepare_store(keys, _CTX)
+    manager.complete_store(keys, _CTX)
+    cache.write(keys, _CTX)
+    cache.fs.drain_jobs()
+    manager._process_finished_jobs()
+    for k in keys:
+        cache.discard_cpu(k)
+    manager.prepare_store(original, _CTX)
+    cache.ends.update(dict.fromkeys(original, 16))
+    manager.complete_store(original, _CTX)
+    decisions = []
+    cache.eviction_callback = lambda *args: decisions.append(args)
+    assert not cache.make_room(
+        2,
+        _CTX,
+        {keys[i] for i in protect},
+        set().__contains__,
+        max_evictions=1,
+        retiring={keys[i] for i in retire},
+    )
+    if expected is None:
+        assert not decisions and not cache.counts["last_copy"]
+    else:
+        assert cache.counts["last_copy"] == cache.counts["ssd_last_copy"] == 1
+        assert decisions == [
+            ([keys[expected]], 3 - len(protect) - len(retire), int(expected > 0))
+        ]
+        assert keys[expected] not in cache.files
+        assert list(cache.lost) == ([keys[expected]] if depths else [])
+    manager.reset_cache()
+    assert not cache.lost and cache.available == 3

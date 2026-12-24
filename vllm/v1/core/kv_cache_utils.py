@@ -2261,6 +2261,12 @@ def per_layer_cache_enabled(config: VllmConfig) -> bool:
         raise ValueError("layer_ordered_release requires hybrid_per_layer")
     if options.get("hybrid_layer_restore") is True and not enabled:
         raise ValueError("hybrid_layer_restore requires hybrid_per_layer")
+    if options.get("hybrid_group_restore") is True and enabled:
+        raise ValueError("hybrid_group_restore requires native grouping")
+    if options.get("layerwise_cache_recovery") is True and not (
+        enabled and options.get("hybrid_layer_restore") is True
+    ):
+        raise ValueError("layerwise_cache_recovery requires hybrid_layer_restore")
     return enabled
 
 
@@ -2269,10 +2275,13 @@ def get_kv_cache_groups(
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
     """Keep native page normalization even when each layer owns a page table."""
-    if not per_layer_cache_enabled(vllm_config):
+    per_layer = per_layer_cache_enabled(vllm_config)
+    extra = getattr(vllm_config, "additional_config", None)
+    native = isinstance(extra, dict) and extra.get("hybrid_group_restore") is True
+    if not per_layer and not native:
         return _get_native_kv_cache_groups(vllm_config, kv_cache_spec)
 
-    restore = vllm_config.additional_config.get("hybrid_layer_restore") is True
+    restore = native or extra.get("hybrid_layer_restore") is True
     if restore:
         transfer = vllm_config.kv_transfer_config
         scheduler = vllm_config.scheduler_config
@@ -2303,6 +2312,7 @@ def get_kv_cache_groups(
         if (
             transfer is None
             or not (simple or tiered)
+            or ((native or extra.get("layerwise_cache_recovery")) and not tiered)
             or transfer.kv_role != "kv_both"
             or scheduler.async_scheduling
             or not cache.enable_prefix_caching
@@ -2335,6 +2345,8 @@ def get_kv_cache_groups(
         raise ValueError("hybrid_per_layer requires FullAttention and aligned Mamba")
 
     groups = _get_native_kv_cache_groups(vllm_config, kv_cache_spec)
+    if native:
+        return groups
     # Native groups bucket layers by type. Restore model registration order.
     by_layer = {
         name: replace(

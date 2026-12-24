@@ -304,6 +304,11 @@ class SchedulerOutput:
     # Number of spec tokens to schedule for the next step.
     num_spec_tokens_to_schedule: int = 0
 
+    # An isolated subbatch rebuilding historical tokens below this layer.
+    # The source request remains waiting and this subbatch never samples.
+    layerwise_recovery_end_layer: int | None = None
+    layerwise_recovery_last_chunk: bool = False
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
