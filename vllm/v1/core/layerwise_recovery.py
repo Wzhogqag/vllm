@@ -4,14 +4,19 @@
 
 import re
 import time
-from collections import Counter
-from dataclasses import dataclass
+from collections import Counter, OrderedDict
+from dataclasses import dataclass, replace
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import LayerRestore
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import OffloadKey
@@ -121,8 +126,11 @@ class RepairLease:
     retained: list[KVCacheBlock]
     allocated: list[KVCacheBlock]
     low_count: int
-    hashes: tuple[bytes, ...]
+    hashes: tuple[BlockHash, ...]
     receiving: bool
+    chunks: tuple[int, ...]
+    expected: dict[tuple[int, int], bytes]
+    chunk_index: int = 0
     computed: int = 0
     in_flight: bool = False
     cancelled: bool = False
@@ -156,6 +164,20 @@ class LayerwiseCacheRecovery:
             raise ValueError("Recovery requires at least one aligned block per step")
         self.depths = tuple(layer_number(g.layer_names[0]) for g in self.groups)
         self.layers.cache.depths = self.depths
+        widths = []
+        for group in self.groups:
+            spec = group.kv_cache_spec
+            if isinstance(spec, MambaSpec):
+                widths.append(replace(spec, page_size_padded=None).page_size_bytes)
+            else:
+                assert isinstance(spec, FullAttentionSpec)
+                widths.append(spec.unpadded_page_size_bytes)
+        self.layers.cache.page_bytes = tuple(widths)
+        # A prefix hash identifies tokens, not the numerical history of a
+        # particular cache row. Replay is a hint. Only matching bytes authorize
+        # publication, even if a more recent producer used different batches.
+        self.history: OrderedDict[BlockHash, tuple[int, ...]] = OrderedDict()
+        self.history_limit = len(self.pool.blocks) * 4
         self.linear = {
             i
             for i, g in enumerate(self.groups)
@@ -171,6 +193,32 @@ class LayerwiseCacheRecovery:
         if self.audit_callback is not None:
             self.audit_callback({"event": event, **data})
 
+    def record_chunk(self, request: Request, count: int) -> None:
+        """Record completed, aligned ordinary prefill chunks only."""
+        end = request.num_computed_tokens
+        if (
+            count <= 0
+            or count > self.max_chunk_tokens
+            or count % self.block_size
+            or end < count
+            or end > request.num_prompt_tokens
+            or end % self.block_size
+            or end // self.block_size > len(request.block_hashes)
+        ):
+            return
+        key = request.block_hashes[end // self.block_size - 1]
+        start = (end - count) // self.block_size
+        # Snapshot the complete sequence. Recomputing a shorter, shared
+        # endpoint later must not silently change a descendant's chunking.
+        prior = self.history.get(request.block_hashes[start - 1]) if start else ()
+        if prior is None:
+            self.history.pop(key, None)
+            return
+        self.history[key] = (*prior, count)
+        self.history.move_to_end(key)
+        if len(self.history) > self.history_limit:
+            self.history.popitem(last=False)
+
     def _candidate(self, request: Request, common: int):
         """Search aligned endpoints. Absence alone never proves eviction."""
         cache = self.layers.cache
@@ -184,6 +232,7 @@ class LayerwiseCacheRecovery:
             ):
                 continue
             missing: set[int] = set()
+            expected: dict[tuple[int, int], bytes] = {}
             local: list[dict[int, KVCacheBlock]] = [{} for _ in self.groups]
             external: dict[int, dict[int, KVCacheBlock]] = {}
             for gid, depth in enumerate(self.depths):
@@ -192,8 +241,9 @@ class LayerwiseCacheRecovery:
                     found = self.lookup.get_cached_block(hashes[col], [gid])
                     if not found:
                         k = OffloadKey(make_block_hash_with_group_id(hashes[col], gid))
+                        digest = cache.lost.get(k)
                         if (
-                            k not in cache.lost
+                            digest is None
                             or k in cache.reading
                             or k in cache.writing
                             or cache.policy.get(k) is not None
@@ -201,6 +251,7 @@ class LayerwiseCacheRecovery:
                         ):
                             break
                         missing.add(depth)
+                        expected[gid, col] = digest
                     else:
                         page = found[0]
                         if page.block_hash_num_tokens != (col + 1) * self.block_size:
@@ -214,7 +265,11 @@ class LayerwiseCacheRecovery:
                 break
             else:
                 if missing:
-                    return cols, sorted(missing), local, external
+                    chunks = self.history.get(hashes[cols - 1])
+                    if not chunks or sum(chunks) != cols * self.block_size:
+                        self.stats["missing_history"] += 1
+                        continue
+                    return cols, sorted(missing), local, external, chunks, expected
         return None
 
     def prepare(self, request: Request, common: int, reserved: int = 0) -> bool:
@@ -244,11 +299,10 @@ class LayerwiseCacheRecovery:
             candidate = self._candidate(request, common)
             if candidate is None:
                 return False
-            cols, missing, local, external = candidate
+            cols, missing, local, external, chunks, expected = candidate
             end = missing[-1] + 1
             length = cols * self.block_size
-            chunk_cols = self.max_chunk_tokens // self.block_size
-            steps = cdiv(cols, chunk_cols)
+            steps = len(chunks)
             low = 0
             for gid, depth in enumerate(self.depths):
                 if depth < end:
@@ -283,8 +337,8 @@ class LayerwiseCacheRecovery:
                         # The previous chunk is fenced before reuse. Only the
                         # immediately preceding endpoint can be a source.
                         pair = [next(pages) for _ in range(min(2, steps))]
-                        for i in range(steps):
-                            col = min((i + 1) * chunk_cols, cols) - 1
+                        for i, endpoint in enumerate(accumulate(chunks)):
+                            col = endpoint // self.block_size - 1
                             rows[gid][col] = pair[i % 2]
                     else:
                         rows[gid][:] = [next(pages) for _ in range(cols)]
@@ -302,6 +356,8 @@ class LayerwiseCacheRecovery:
                     low,
                     tuple(request.block_hashes[:cols]),
                     restore is not None,
+                    chunks,
+                    expected,
                 )
             except BaseException:
                 self.pool.free_blocks(allocated)
@@ -326,6 +382,8 @@ class LayerwiseCacheRecovery:
                 external=required - low,
                 private=low,
                 chunks=steps,
+                chunk_tokens=list(chunks),
+                checked_pages=len(expected),
             )
             return True
         finally:
@@ -353,7 +411,7 @@ class LayerwiseCacheRecovery:
             return SchedulerOutput.make_empty()
         if lease.in_flight:
             raise RuntimeError("Only one recovery chunk may be in flight")
-        count = min(self.max_chunk_tokens, lease.num_tokens - lease.computed)
+        count = lease.chunks[lease.chunk_index]
         output = SchedulerOutput.make_empty()
         rid = lease.request.request_id
         output.num_scheduled_tokens = {rid: count}
@@ -363,6 +421,11 @@ class LayerwiseCacheRecovery:
         output.layerwise_recovery_last_chunk = (
             lease.computed + count == lease.num_tokens
         )
+        if output.layerwise_recovery_last_chunk:
+            output.layerwise_recovery_checks = [
+                (gid, lease.destinations[gid][col].block_id)
+                for gid, col in lease.expected
+            ]
         ids = tuple(
             [b.block_id for b in group]
             if self.depths[gid] < lease.end_layer
@@ -401,7 +464,7 @@ class LayerwiseCacheRecovery:
         if result.layerwise_recovery_completed != lease.request.request_id:
             # No fence acknowledgement: keep all pages quarantined.
             raise RuntimeError("Missing layerwise repair GPU fence acknowledgement")
-        count = min(self.max_chunk_tokens, lease.num_tokens - lease.computed)
+        count = lease.chunks[lease.chunk_index]
         if (
             output.num_scheduled_tokens != {lease.request.request_id: count}
             or output.layerwise_recovery_end_layer != lease.end_layer
@@ -424,6 +487,7 @@ class LayerwiseCacheRecovery:
             self._release(published=False)
             return
         lease.computed += count
+        lease.chunk_index += 1
         self.stats["repair_layer_tokens"] += count * lease.end_layer
         self.stats["skipped_upper_layer_tokens"] += count * (
             len(self.groups) - lease.end_layer
@@ -431,6 +495,17 @@ class LayerwiseCacheRecovery:
         self.stats["repair_subbatches"] += 1
         if lease.computed < lease.num_tokens:
             return
+        if result.layerwise_recovery_digests != list(lease.expected.values()):
+            self.stats["digest_fallbacks"] += 1
+            self.emit(
+                "repair_reject",
+                request=lease.request.request_id,
+                reason="page_digest",
+                checked_pages=len(lease.expected),
+            )
+            self._release(published=False)
+            return
+        self.stats["verified_pages"] += len(lease.expected)
         started = time.perf_counter_ns()
         try:
             self._publish(lease)
@@ -464,6 +539,21 @@ class LayerwiseCacheRecovery:
                 )
                 if block.is_null or not block.ref_cnt:
                     raise RuntimeError("Recovery page no longer pinned")
+                if self.depths[gid] < lease.end_layer:
+                    old = self.lookup.get_cached_block(lease.hashes[col], [gid])
+                    digest = lease.expected.get((gid, col))
+                    if digest is None:
+                        # The original may live only on CPU or SSD. Never
+                        # shadow it with a private intermediate calculation.
+                        if (
+                            not old
+                            or old[0].block_hash_num_tokens
+                            != (col + 1) * self.block_size
+                        ):
+                            raise RuntimeError("Original recovery source disappeared")
+                        continue
+                    if old or self.layers.cache.lost.get(OffloadKey(key)) != digest:
+                        raise RuntimeError("Recovery target changed before publication")
                 if block.block_hash is not None:
                     if (
                         block.block_hash != key
@@ -471,8 +561,7 @@ class LayerwiseCacheRecovery:
                     ):
                         raise RuntimeError("Retained prefix changed before publication")
                 else:
-                    # Do not replace a shared GPU page. The recomputed copy
-                    # was only needed to produce the next layer's inputs.
+                    # Promote a loaded high page or publish a verified hole.
                     mask[col] = (
                         self.pool.cached_block_hash_to_block.get_one_block(key) is None
                     )

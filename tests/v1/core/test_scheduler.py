@@ -7095,7 +7095,8 @@ def test_tier_reclaim_spare_gpu_copy_before_last_file(tier_scheduler):
 
 
 @pytest.mark.parametrize(
-    "outcome", ["publish", "cancel_dma", "cancel", "fault", "stale"]
+    "outcome",
+    ["publish", "cancel_dma", "cancel", "fault", "stale", "no_digest", "changed"],
 )
 def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
@@ -7110,7 +7111,13 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
     cache.discard_cpu(lost)
     # Unpublished, failed or still in-flight data must not be "repaired".
     assert not recovery.prepare(req, 4)
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 0
     cache.record_loss(lost)
+    assert not recovery.prepare(req, 4)
+    cache.lost[lost] = b"k" * 32
     cache.reading.add(lost)
     assert not recovery.prepare(req, 4)
     cache.reading.clear()
@@ -7154,6 +7161,12 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
                 scheduler.update_from_output(out, ack)
             assert lease.in_flight and lease.computed == 4 * i
             ack.layerwise_recovery_completed = req.request_id
+            if i == 3:
+                assert out.layerwise_recovery_checks == [(0, d.block_id)]
+                if outcome != "no_digest":
+                    ack.layerwise_recovery_digests = [b"k" * 32]
+                if outcome == "changed":
+                    cache.lost[lost] = b"v" * 32
             if outcome == "cancel" and i == 1:
                 scheduler.finish_requests(
                     req.request_id, RequestStatus.FINISHED_ABORTED
@@ -7177,8 +7190,26 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
     else:
         assert lost in cache.lost and not recovery.stats["repairs_published"]
         assert all(b.block_hash is None for b in lease.allocated)
+        if outcome == "no_digest":
+            assert recovery.stats["digest_fallbacks"] == 1
+            ordinary = scheduler.schedule()
+            assert ordinary.layerwise_recovery_end_layer is None
+            # The shorter prefix still needs one of the ordinary Full loads.
+            jobs = ordinary.kv_connector_metadata.load_jobs
+            assert len(jobs) == 1
+            scheduler._update_from_kv_xfer_finished(
+                KVConnectorOutput(
+                    finished_recving={req.request_id},
+                    kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(jobs, 1)
+                    ),
+                )
+            )
+            assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 5}
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
     assert not recovery.attempted and pool.get_num_free_blocks() == 128
+    assert scheduler.reset_prefix_cache(reset_connector=True)
+    assert not recovery.history
 
 
 def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
@@ -7191,7 +7222,11 @@ def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
     cache = layers.cache
     lost = next(k for k in sources if k[-1] == 3 and cache.ends[k] == 8)
     cache.discard_file(lost)
-    cache.record_loss(lost)
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    cache.record_loss(lost, digest=b"k" * 32)
     assert not recovery.prepare(req, 4)
     assert not layers.scheduler.has_pending_push_work()
     assert layers.pool.get_num_free_blocks() == 128

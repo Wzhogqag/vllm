@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker side of serialized, fence-acknowledged layer-prefix repair."""
 
+import hashlib
 import time
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,22 @@ def filter_recovery_attn_groups(attn_groups, end_layer: int):
         ]
         for groups in attn_groups
     ]
+
+
+def _page_digests(
+    runner: "GPUModelRunner", checks: list[tuple[int, int]]
+) -> list[bytes]:
+    # Use the same singleton views and byte widths as the GPU -> CPU copy.
+    connector = runner.kv_connector.kv_connector
+    handler = connector.connector_worker.worker._store_handler
+    result = []
+    for gid, block_id in checks:
+        (ref,) = handler.layer_refs_per_group[gid]
+        data = handler.src_tensors[ref.tensor_idx][block_id, : ref.page_size_bytes]
+        if data.element_size() != 1 or data.numel() != ref.page_size_bytes:
+            raise ValueError("Invalid singleton recovery page")
+        result.append(hashlib.sha256(data.cpu().numpy()).digest())
+    return result
 
 
 def execute_recovery(
@@ -65,6 +82,13 @@ def execute_recovery(
     torch.accelerator.synchronize()
     completed = time.perf_counter_ns()
     completed_cpu = time.thread_time_ns()
+    digests = None
+    if error is None and scheduler_output.layerwise_recovery_checks:
+        try:
+            digests = _page_digests(runner, scheduler_output.layerwise_recovery_checks)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:1000]
+    verified = time.perf_counter_ns()
     if scheduler_output.layerwise_recovery_last_chunk or error is not None:
         runner._remove_request(rid)
     return ModelRunnerOutput(
@@ -73,9 +97,11 @@ def execute_recovery(
         kv_connector_output=kv_output,
         layerwise_recovery_completed=rid,
         layerwise_recovery_error=error,
+        layerwise_recovery_digests=digests,
         layerwise_recovery_timings={
             "repair_enqueue_ns": enqueued - started,
             "repair_fence_ns": completed - enqueued,
+            "repair_digest_ns": verified - completed,
             "repair_enqueue_cpu_ns": enqueued_cpu - started_cpu,
             "repair_fence_cpu_ns": completed_cpu - enqueued_cpu,
         },

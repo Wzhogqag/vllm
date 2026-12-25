@@ -308,6 +308,8 @@ class SchedulerOutput:
     # The source request remains waiting and this subbatch never samples.
     layerwise_recovery_end_layer: int | None = None
     layerwise_recovery_last_chunk: bool = False
+    # Ordered (cache group, physical row) pairs for lost pages only.
+    layerwise_recovery_checks: list[tuple[int, int]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

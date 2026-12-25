@@ -20,6 +20,7 @@ Key Design Principles:
    protecting chunks from eviction until complete_read() is called
 """
 
+import hashlib
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
@@ -997,14 +998,15 @@ class LayerTierCache:
         # engine's cache. The caller owns the per-run root and its cleanup.
         Path(f"{mapper.base_path}_r{mapper.rank}").mkdir(mode=0o700)
         self.ends: dict[OffloadKey, int] = {}
-        self.files: OrderedDict[OffloadKey, None] = OrderedDict()
+        self.files: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
         self.writing: set[OffloadKey] = set()
         self.reading: set[OffloadKey] = set()
         self.failed_writes: Counter[OffloadKey] = Counter()
         self.counts: Counter[str] = Counter()
         # Only the singleton recovery mode orders last copies by model depth.
         self.depths: tuple[int, ...] | None = None
-        self.lost: OrderedDict[OffloadKey, None] = OrderedDict()
+        self.page_bytes: tuple[int, ...] | None = None
+        self.lost: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
         self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
             None
         )
@@ -1086,8 +1088,11 @@ class LayerTierCache:
             return
         self.writing.difference_update(job.keys)
         if result.success:
-            self.files.update(dict.fromkeys(job.keys))
-            for key in job.keys:
+            # This synchronous completion still owns the original CPU rows.
+            # Record the effective TP1 singleton bytes, excluding alignment
+            # padding, before a subsequent allocation can recycle the slots.
+            for key, slot in zip(job.keys, job.chunk_ids, strict=True):
+                self.files[key] = self.page_digest(key, int(slot))
                 self.failed_writes.pop(key, None)
             self.counts["ssd_write"] += len(job.keys)
         else:
@@ -1097,12 +1102,25 @@ class LayerTierCache:
             self.failed_writes.update(job.keys)
             self.counts["write_failed"] += len(job.keys)
 
-    def record_loss(self, key: OffloadKey, *, gpu: bool = False) -> None:
+    def page_digest(self, key: OffloadKey, slot: int) -> bytes | None:
+        if self.page_bytes is None:
+            return None
+        size = self.page_bytes[get_offload_group_idx(key)]
+        rows = self.cpu.get_kv_memoryview()
+        stride = rows.strides[0]
+        if not (0 <= slot < len(rows) and 0 < size <= stride):
+            return None
+        offset = slot * stride
+        return hashlib.sha256(rows.cast("B")[offset : offset + size]).digest()
+
+    def record_loss(
+        self, key: OffloadKey, *, gpu: bool = False, digest: bytes | None = None
+    ) -> None:
         """Only an actual capacity loss can justify partial recomputation."""
         self.counts["last_copy"] += 1
         self.counts["gpu_last_copy" if gpu else "ssd_last_copy"] += 1
         if self.depths is not None:
-            self.lost[key] = None
+            self.lost[key] = digest
             self.lost.move_to_end(key)
             # A stale or forgotten hint can only cause a normal cache miss.
             if len(self.lost) > 4 * (self.capacity + self.cpu._num_chunks):
@@ -1180,8 +1198,9 @@ class LayerTierCache:
             if selected and self.failed_writes:
                 raise OSError("Previous SSD write failed, CPU retained")
             for key in selected:
+                digest = self.files[key]
                 self.discard_file(key)
-                self.record_loss(key)
+                self.record_loss(key, digest=digest)
             if selected and self.eviction_callback is not None:
                 self.eviction_callback(selected, len(eligible), changed)
 

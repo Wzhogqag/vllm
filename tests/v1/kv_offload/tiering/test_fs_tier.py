@@ -1125,8 +1125,12 @@ def test_layer_files_pressure_needs_no_reclaimable_duplicate(layer_files):
     ],
 )
 def test_last_copy_stable_layer_order(layer_files, depths, protect, retire, expected):
+    import hashlib
+
     cache, original = layer_files
     cache.depths = depths
+    if depths:
+        cache.page_bytes = (5, 7)
     manager = cache.owner
     for k in original:
         cache.discard_cpu(k)
@@ -1134,6 +1138,11 @@ def test_last_copy_stable_layer_order(layer_files, depths, protect, retire, expe
     cache.ends.update(dict.fromkeys(keys, 16))
     manager.prepare_store(keys, _CTX)
     manager.complete_store(keys, _CTX)
+    rows = cache.cpu.get_kv_memoryview()
+    for n, k in enumerate(keys):
+        slot = int(cache.policy.get(k).chunk_id)
+        start = slot * rows.strides[0]
+        rows.cast("B")[start : start + 8] = bytes([n + 1]) * 8
     cache.write(keys, _CTX)
     cache.fs.drain_jobs()
     manager._process_finished_jobs()
@@ -1161,5 +1170,11 @@ def test_last_copy_stable_layer_order(layer_files, depths, protect, retire, expe
         ]
         assert keys[expected] not in cache.files
         assert list(cache.lost) == ([keys[expected]] if depths else [])
+        if depths:
+            size = 7 if expected else 5
+            assert (
+                cache.lost[keys[expected]]
+                == hashlib.sha256(bytes([expected + 1]) * size).digest()
+            )
     manager.reset_cache()
     assert not cache.lost and cache.available == 3

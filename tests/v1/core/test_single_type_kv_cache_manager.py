@@ -1181,7 +1181,8 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
 
 
 @pytest.mark.parametrize("missing,end", [({3}, 4), ({0, 1, 2, 3}, 4), ({0, 6}, 7)])
-def test_repair_multichunk_permuted_groups(missing, end):
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_repair_multichunk_permuted_groups(missing, end, mismatch):
     from types import SimpleNamespace
 
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
@@ -1203,7 +1204,8 @@ def test_repair_multichunk_permuted_groups(missing, end):
         prepare=lambda *args: True,
         committed=lambda: None,
     )
-    lookup = JointBlockLookup(pool, None, lambda _: None)
+    external = {}
+    lookup = JointBlockLookup(pool, None, external.get)
     recovery = LayerwiseCacheRecovery(manager, lookup, layers, 8)
     assert cache.depths == tuple(order)
     shared = []
@@ -1211,26 +1213,66 @@ def test_repair_multichunk_permuted_groups(missing, end):
         for col in range(7) if depth % 4 == 3 else (6,):
             key = make_block_hash_with_group_id(req.block_hashes[col], gid)
             if depth in missing and (col == 6 or col == 1):
-                cache.lost[key] = None
+                cache.lost[key] = bytes([depth, col]) * 16
+                continue
+            if depth == 3 and col == 4:
+                # This lower Full page only exists on another tier. Its
+                # recomputed temporary copy must not shadow the original.
+                external[key] = 20
                 continue
             (b,) = pool.get_new_blocks(1)
             pool._insert_block_hash(key, b, (col + 1) * 4)
             shared.append((key, b))
+    chunks = [8, 4, 8, 4, 4]
+    for n in chunks[:-1]:
+        req.num_computed_tokens += n
+        recovery.record_chunk(req, n)
+    req.num_computed_tokens = 0
+    assert not recovery.prepare(req, 0)
+    assert recovery.stats["missing_history"]
+    req.num_computed_tokens = 28
+    recovery.record_chunk(req, chunks[-1])
+    req.num_computed_tokens = 4
+    recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 8
+    recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 0
     assert recovery.prepare(req, 0)
     assert recovery.active.end_layer == end
-    for n in [8, 8, 8, 4]:
+    expected = list(cache.lost.values())
+    if mismatch:
+        expected[-1] = b"x" * 32
+    for i, n in enumerate(chunks):
         work = recovery.schedule()
         assert work.total_num_scheduled_tokens == n
         assert work.layerwise_recovery_end_layer == end
+        last = i == len(chunks) - 1
+        assert len(work.layerwise_recovery_checks or ()) == (
+            len(expected) if last else 0
+        )
         recovery.complete(
             work,
             ModelRunnerOutput(
-                req_ids=[], req_id_to_index={}, layerwise_recovery_completed="recover"
+                req_ids=[],
+                req_id_to_index={},
+                layerwise_recovery_completed="recover",
+                layerwise_recovery_digests=expected if last else None,
             ),
         )
-    assert not recovery.active and not cache.lost
+    assert not recovery.active
+    assert all(
+        pool.cached_block_hash_to_block.get_one_block(k) is None for k in external
+    )
     assert all(b.ref_cnt == 1 and b.block_hash == k for k, b in shared)
     pool.free_blocks([b for _, b in shared])
     assert pool.get_num_free_blocks() == 128
-    assert manager.get_joint_blocks(req, lookup)[1] == 28
+    if mismatch:
+        assert recovery.stats["digest_fallbacks"] == 1 and cache.lost
+        assert not recovery.prepare(req, 0)
+        assert all(
+            pool.cached_block_hash_to_block.get_one_block(k) is None for k in cache.lost
+        )
+        return
+    assert not cache.lost
+    assert manager.get_joint_blocks(req, lookup)[3].tokens == 28
     assert recovery.stats["repair_layer_tokens"] == 28 * end

@@ -377,6 +377,7 @@ class ModelRunnerOutput:
     layerwise_recovery_completed: str | None = None
     layerwise_recovery_error: str | None = None
     layerwise_recovery_timings: dict[str, int] | None = None
+    layerwise_recovery_digests: list[bytes] | None = None
 
     @staticmethod
     def with_kv_conn_output_only(
