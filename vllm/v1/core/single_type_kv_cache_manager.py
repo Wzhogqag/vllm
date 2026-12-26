@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
@@ -1512,6 +1512,7 @@ class MambaManager(SingleTypeKVCacheManager):
         # class applies for attention groups whose KV cache is partitioned.
         self.block_size = kv_cache_spec.block_size
         self.mamba_cache_mode = kv_cache_spec.mamba_cache_mode
+        self.trace_totals: Counter[str] | None = None
         self.num_speculative_blocks: int = kv_cache_spec.num_speculative_blocks
         self.has_prefill_checkpoint_blocks = (
             self.mamba_cache_mode == "align"
@@ -1782,6 +1783,9 @@ class MambaManager(SingleTypeKVCacheManager):
             # To put it in the next step, we return num_gpu_blocks + 1 so
             # that kv_cache_manager will think there is no enough blocks to allocate now
             # and don't schedule it in the current step.
+            if self.trace_totals is not None:
+                self.trace_totals["same_step_conflict"] += 1
+                self.trace_totals["new"] += self.block_pool.num_gpu_blocks + 1
             return self.block_pool.num_gpu_blocks + 1
         if self.mamba_cache_mode != "align":
             # Allocate extra `num_speculative_blocks` blocks for
@@ -1857,6 +1861,13 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
+            if self.trace_totals is not None:
+                self.trace_totals.update(
+                    new=num_new_blocks,
+                    idle=num_evictable_computed_blocks,
+                    input=int(total_computed_tokens > 0),
+                    internal=checkpoint_block,
+                )
             return num_new_blocks + num_evictable_computed_blocks
 
     def batch_block_count(self, request_id: str, num_tokens: int) -> int | None:

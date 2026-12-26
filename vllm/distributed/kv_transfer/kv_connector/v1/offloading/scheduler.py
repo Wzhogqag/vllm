@@ -1872,6 +1872,22 @@ class OffloadingConnectorScheduler:
             assert job_status.pending_count == 0
 
             req_status = self._req_status[job_status.req_id]
+            if (
+                self.layers is not None
+                and (trace := self.layers.cache.allocation_trace) is not None
+            ):
+                for key in job_status.keys:
+                    cache = self.layers.cache
+                    slot = int(cache.policy.get(key).chunk_id)
+                    digest = cache.page_digest(key, slot)
+                    trace.emit(
+                        "d2h_receipt" if job_status.is_store else "h2d_receipt",
+                        job=job_id,
+                        owner=job_status.req_id,
+                        cpu_slot=slot,
+                        key=key.hex(),
+                        digest=digest.hex() if digest else None,
+                    )
             if job_status.is_store:
                 self.manager.complete_store(job_status.keys, req_status.req_context)
                 if self.layers is not None:
@@ -2091,6 +2107,17 @@ class LayerOffload:
         scheduler._jobs[jid] = TransferJobStatus(
             req_id, scheduler.config.num_workers, tuple(pages), store
         )
+        if (trace := self.cache.allocation_trace) is not None:
+            for k in keys:
+                trace.emit(
+                    "d2h" if store else "h2d",
+                    job=jid,
+                    owner=req_id,
+                    key=k.hex(),
+                    gpu=pages[k].block_id,
+                    group=get_offload_group_idx(k),
+                    end=self.cache.ends.get(k),
+                )
 
     def release_sources(self, jid: int) -> None:
         pages = self.pins.pop(jid)
@@ -2193,6 +2220,30 @@ class LayerOffload:
                 return False
 
         victims = self._victims(count, hits)
+        trace = cache.allocation_trace
+        if trace is not None:
+            trace.emit(
+                "prepare",
+                slots=count,
+                victims=len(victims),
+                targets=len(holes),
+                free_cpu=cache.cpu._get_num_free_chunks(),
+                free_ssd=cache.available,
+                reading=len(cache.reading),
+                writing=len(cache.writing),
+            )
+            for k in sorted(holes):
+                trace.emit(
+                    "target", key=k.hex(), cpu=cache.in_cpu(k), ssd=k in cache.files
+                )
+            for page, k in victims:
+                trace.emit(
+                    "victim",
+                    key=k.hex(),
+                    gpu=page.block_id,
+                    cpu=cache.in_cpu(k),
+                    ssd=k in cache.files,
+                )
         if not victims and not holes:
             return True
         retiring = {p.block_id for p, _ in victims}
@@ -2242,6 +2293,8 @@ class LayerOffload:
                 return None
             if restore:
                 cache.counts["restore_no_space"] += 1
+                if trace is not None:
+                    trace.emit("blocked", reason="backup", outstanding=len(missing))
                 return False
             # A single allocation can retire more unique pages than both
             # lower tiers can hold. Only the excess is lost on GPU reuse.
@@ -2272,6 +2325,8 @@ class LayerOffload:
             if self.scheduler.has_pending_push_work() or cache.reading:
                 return None
             cache.counts["restore_no_space"] += 1
+            if trace is not None:
+                trace.emit("blocked", reason="promotion", outstanding=len(absent))
             return False
         self.victims = victims
         return True
@@ -2284,6 +2339,8 @@ class LayerOffload:
         for page, key in self.victims:
             if page.block_hash == key:
                 continue
+            if (trace := self.cache.allocation_trace) is not None:
+                trace.emit("gpu_reused", key=key.hex(), gpu=page.block_id)
             counts["gpu_released"] += 1
             if (
                 key in removed

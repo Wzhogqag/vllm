@@ -291,13 +291,26 @@ class LayerwiseCacheRecovery:
         # private low row, and both the input and output recurrent states.
         full = len(self.groups) - len(self.linear)
         budget = cdiv(request.num_tokens, self.block_size) * full + 2 * len(self.linear)
-        if budget + reserved > self.pool.get_num_free_blocks():
+        trace = self.manager.allocation_trace
+        free = self.pool.get_num_free_blocks()
+        if trace is not None:
+            trace.begin(request, "repair")
+            trace.emit(
+                "repair_budget",
+                required=budget,
+                available=free - reserved,
+                reserved=reserved,
+                gap=max(0, budget + reserved - free),
+            )
+        if budget + reserved > free:
             self.stats["budget_skips"] += 1
             return False
         started = time.perf_counter_ns()
         try:
             candidate = self._candidate(request, common)
             if candidate is None:
+                if trace is not None:
+                    trace.emit("no_candidate")
                 return False
             cols, missing, local, external, chunks, expected = candidate
             end = missing[-1] + 1
@@ -315,7 +328,26 @@ class LayerwiseCacheRecovery:
             required = low + sum(map(len, external.values()))
             count = required + sum(p.ref_cnt == 0 for p in retained)
             assert count <= budget
+            if trace is not None:
+                trace.emit(
+                    "candidate",
+                    prefix=length,
+                    depth=end,
+                    private=low,
+                    external=required - low,
+                    retained=len(retained),
+                    slots=count,
+                    missing=len(expected),
+                )
             ready = self.layers.prepare(request, count, hits, restore)
+            if trace is not None:
+                trace.emit(
+                    "repair_ready"
+                    if ready
+                    else "wait_io"
+                    if ready is None
+                    else "no_tier_space"
+                )
             if ready is None:
                 self.stats["tier_retries"] += 1
                 return True

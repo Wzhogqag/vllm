@@ -7212,6 +7212,160 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
     assert not recovery.history
 
 
+def test_tier_trace_bounded_budget_failure(tier_scheduler):
+    from vllm.v1.core.kv_cache_manager import AllocationTrace
+
+    scheduler, _, layers, _ = tier_scheduler
+    trace = AllocationTrace(2)
+    scheduler.set_allocation_trace(trace)
+    held = layers.pool.get_new_blocks(128)
+    try:
+        for _ in range(2):
+            assert not scheduler.schedule().total_num_scheduled_tokens
+        assert not layers.pins
+        report = trace.snapshot()
+        assert report["dropped"] == 2
+        last = report["events"][-1]
+        assert last["event"] == "sequence"
+        assert last["available"] == 0
+        assert last["gap"] == last["required"] > 0
+        assert last["linear"]["new"] == 3 and last["full"] == 5
+    finally:
+        scheduler.set_allocation_trace(None)
+        layers.pool.free_blocks(held)
+
+
+@pytest.mark.parametrize("tracing", [True, False])
+@pytest.mark.parametrize("spare", [0, 2])
+def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path):
+    """Two admission paths choose different victims without any GPU overwrite."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+    from vllm.v1.core.kv_cache_manager import AllocationTrace
+    from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, sources = tier_scheduler
+    cache, pool = layers.cache, layers.pool
+    recovery = LayerwiseCacheRecovery(
+        scheduler.kv_cache_manager, scheduler.layer_lookup, layers, 4
+    )
+    scheduler.layerwise_recovery = recovery
+    scheduler.max_num_scheduled_tokens = 4
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    lost = next(k for k in sources if k[-1] == 0)
+    cache.discard_cpu(lost)
+    cache.record_loss(lost, digest=b"k" * 32)
+    ctx = layers.scheduler._req_status[req.request_id].req_context
+
+    def filler(i):
+        return make_block_hash_with_group_id(BlockHash(i.to_bytes(32, "big")), 3)
+
+    disk = [filler(i) for i in range(150, 154 - spare)]
+    cache.ends.update(dict.fromkeys(disk, 4))
+    cache.owner.prepare_store(disk, ctx)
+    cache.owner.complete_store(disk, ctx)
+    cache.write(disk, ctx)
+    cache.fs.drain_jobs()
+    cache.owner._process_finished_jobs()
+    for k in disk:
+        cache.discard_cpu(k)
+    assert cache.available == spare and cache.cpu._get_num_free_chunks() == 4
+    pages = pool.get_new_blocks(128)
+    retained = {0: (1, 3), 1: (2, 3), 6: (3, 0), 7: (3, 2)}
+    for i, p in enumerate(pages):
+        if i in retained:
+            gid, col = retained[i]
+            key = make_block_hash_with_group_id(req.block_hashes[col], gid)
+            pool._insert_block_hash(key, p, 4 * (col + 1))
+        else:
+            pool._insert_block_hash(filler(i + 1), p, 4)
+    pool.free_blocks(pages)
+    initial = [(p.block_id, p.block_hash) for p in pages]
+    trace = AllocationTrace(512)
+    if tracing:
+        scheduler.set_allocation_trace(trace)
+    batches = []
+    for _ in range(20):
+        out = scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert not out.total_num_scheduled_tokens
+        if meta.load_jobs:
+            assert spare == 2 and recovery.active and not meta.store_jobs
+            scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+            scheduler._update_from_kv_xfer_finished(
+                KVConnectorOutput(
+                    finished_recving={req.request_id},
+                    kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.load_jobs, 1)
+                    ),
+                )
+            )
+            break
+        if not meta.store_jobs:
+            cache.fs.drain_jobs()
+            continue
+        (jid,) = meta.store_jobs
+        batches.append([pages.index(p) for p in layers.pins[jid]])
+        # Simulate the DMA payload deterministically before acknowledging it.
+        rows = cache.cpu.get_kv_memoryview()
+        for p in layers.pins[jid]:
+            slot = int(cache.policy.get(p.block_hash).chunk_id)
+            offset = rows.strides[0] * slot
+            rows.cast("B")[offset : offset + 32] = bytes([p.block_id]) * 32
+        scheduler._update_from_kv_xfer_finished(
+            KVConnectorOutput(
+                kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                    completed_jobs={jid: 1}
+                )
+            )
+        )
+        if len(batches) == 7:
+            break
+    assert pool.get_num_free_blocks() == 128 and not layers.pins
+    if tracing:
+        import json
+
+        (tmp_path / "trace.json").write_text(json.dumps(trace.snapshot()))
+        assert trace.snapshot()["dropped"] == 0
+        scheduler.set_allocation_trace(None)
+    assert not scheduler.kv_cache_manager.allocation_trace
+    if spare:
+        assert batches == [[2, 3, 4, 5]]
+        assert cache.counts["ssd_read"] == 2
+        assert not recovery.active and not recovery.stats["restore_fallbacks"]
+        assert cache.counts["gpu_released"] == 4
+        return
+    assert batches == [[2, 3, 4, 5]] + [[0, 1], [4, 5]] * 3
+    assert recovery.stats["restore_fallbacks"] == 3
+    assert initial == [
+        (p.block_id, p.block_hash) for p in pool.free_block_queue.get_all_free_blocks()
+    ]
+    assert not cache.counts["gpu_released"] and not cache.counts["ssd_read"]
+    if tracing:
+        assert trace.counts["blocked"] == 3
+        assert trace.counts["cpu_release"] == 12
+        assert trace.counts["d2h_receipt"] == 16
+        assert {e["reason"] for e in trace.rows if e["event"] == "cpu_release"} == {
+            "gpu_copy"
+        }
+        assert {e["reason"] for e in trace.rows if e["event"] == "blocked"} == {
+            "promotion"
+        }
+        assert (
+            len(
+                {
+                    (e["key"], e["digest"])
+                    for e in trace.rows
+                    if e["event"] == "d2h_receipt"
+                }
+            )
+            == 6
+        )
+
+
 def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol, overload
@@ -34,6 +35,60 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+
+class AllocationTrace:
+    """Bounded, opt-in scheduler diagnostics. Never call an estimator twice."""
+
+    def __init__(self, limit: int) -> None:
+        if not 1 <= limit <= 100_000:
+            raise ValueError("Invalid allocation trace limit")
+        self.rows: deque[dict] = deque(maxlen=limit)
+        self.counts: Counter[str] = Counter()
+        self.linear: Counter[str] = Counter()
+        self.step = self.attempt = self.serial = 0
+        self.request = self.path = ""
+
+    def begin(self, request: Request, path: str) -> None:
+        self.attempt += 1
+        self.request = request.request_id
+        self.path = path
+        self.emit("attempt", position=request.num_computed_tokens)
+
+    def emit(self, event: str, **data) -> None:
+        self.serial += 1
+        self.counts[event] += 1
+        self.rows.append(
+            dict(
+                seq=self.serial,
+                event=event,
+                step=self.step,
+                request=self.request,
+                path=self.path,
+                attempt=self.attempt,
+                **data,
+            )
+        )
+
+    def budget(
+        self, gate: str, count: int, required: int, available: int, **more
+    ) -> None:
+        self.emit(
+            gate,
+            required=required,
+            available=available,
+            gap=max(0, required - available),
+            full=count - self.linear["new"] - self.linear["idle"],
+            linear=dict(self.linear),
+            **more,
+        )
+
+    def snapshot(self) -> dict:
+        return dict(
+            counts=dict(self.counts),
+            dropped=self.serial - len(self.rows),
+            events=list(self.rows),
+        )
 
 
 @dataclass
@@ -180,6 +235,7 @@ class KVCacheManager:
     ) -> None:
         self.max_model_len = max_model_len
         self.layer_allocation: LayerAllocation | None = None
+        self.allocation_trace: AllocationTrace | None = None
         self.waiting_for_layer_io = False
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
@@ -535,6 +591,9 @@ class KVCacheManager:
                 "external computed tokens"
             )
 
+        trace = self.allocation_trace
+        if trace is not None:
+            trace.begin(request, "restore" if restore else "ordinary")
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -584,11 +643,15 @@ class KVCacheManager:
                     if src.block_hash != make_block_hash_with_group_id(
                         request.block_hashes[col], gid
                     ):
+                        if trace is not None:
+                            trace.emit("source_changed", group=gid, column=col)
                         return None
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
+            if trace is not None:
+                trace.linear.clear()
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
@@ -607,7 +670,19 @@ class KVCacheManager:
                     isinstance(self.coordinator.single_type_managers[g], MambaManager)
                     for g in restore.holes
                 )
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            free = self.block_pool.get_num_free_blocks()
+            if trace is not None:
+                trace.budget(
+                    "sequence",
+                    num_blocks_to_allocate,
+                    required_blocks,
+                    free,
+                    reserved=reserved_blocks,
+                    watermark=watermark_blocks,
+                    prefix=total_computed_tokens,
+                    length=full_num_tokens,
+                )
+            if required_blocks > free:
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -624,6 +699,9 @@ class KVCacheManager:
         # Free on the processed-token basis: in-flight steps' attention windows
         # still read blocks below the optimistic boundary, and rejected spec
         # tokens can roll it back.
+        if trace is not None:
+            before = self.block_pool.get_num_free_blocks()
+            trace.linear.clear()
         self.coordinator.remove_skipped_blocks(
             request.request_id,
             max(0, total_computed_tokens - request.num_in_flight_tokens),
@@ -645,6 +723,24 @@ class KVCacheManager:
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
         required_blocks = num_blocks_to_allocate + watermark_blocks
+        if trace is not None:
+            trace.budget(
+                "step_budget",
+                num_blocks_to_allocate,
+                required_blocks,
+                available_blocks,
+                reserved=reserved_blocks,
+                watermark=watermark_blocks,
+                prefix=total_computed_tokens,
+                new_tokens=num_new_tokens,
+                released=available_blocks + reserved_blocks - before,
+                in_flight=request.num_in_flight_tokens,
+                shared=sum(
+                    not b.is_null and b.ref_cnt > 0
+                    for group in new_computed_block_list
+                    for b in group
+                ),
+            )
         if required_blocks > available_blocks:
             # Cannot allocate new blocks
             return None
@@ -655,6 +751,8 @@ class KVCacheManager:
             )
             if not admitted:
                 self.waiting_for_layer_io = admitted is None
+                if trace is not None:
+                    trace.emit("wait_io" if admitted is None else "no_tier_space")
                 return None
 
         if (
@@ -683,6 +781,15 @@ class KVCacheManager:
         )
         if self.layer_allocation is not None:
             self.layer_allocation.committed()
+        if trace is not None:
+            trace.emit(
+                "allocated",
+                prefix=total_computed_tokens,
+                free=self.block_pool.get_num_free_blocks(),
+                actual=available_blocks
+                + reserved_blocks
+                - self.block_pool.get_num_free_blocks(),
+            )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.

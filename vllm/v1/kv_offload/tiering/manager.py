@@ -26,7 +26,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from typing_extensions import override
@@ -60,6 +60,9 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import AllocationTrace
 
 logger = init_logger(__name__)
 
@@ -497,6 +500,17 @@ class TieringOffloadingManager(OffloadingManager):
                 )
                 self._register_job(job_metadata, tier_idx)
                 tier.submit_load(job_metadata)
+                if (
+                    self.layers is not None
+                    and (trace := self.layers.allocation_trace) is not None
+                ):
+                    for key in entry.keys:
+                        trace.emit(
+                            "ssd_read",
+                            job=job_id,
+                            key=key.hex(),
+                            owner=entry.req_context.req_id,
+                        )
 
         self._pending_load_submissions.clear()
 
@@ -1007,6 +1021,7 @@ class LayerTierCache:
         self.depths: tuple[int, ...] | None = None
         self.page_bytes: tuple[int, ...] | None = None
         self.lost: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
+        self.allocation_trace: AllocationTrace | None = None
         self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
             None
         )
@@ -1033,7 +1048,14 @@ class LayerTierCache:
         if self.policy.get(key) is None:
             self.ends.pop(key, None)
 
-    def discard_cpu(self, key: OffloadKey) -> None:
+    def discard_cpu(self, key: OffloadKey, *, reason: str = "explicit") -> None:
+        if (trace := self.allocation_trace) is not None:
+            trace.emit(
+                "cpu_release",
+                key=key.hex(),
+                reason=reason,
+                cpu_slot=int(self.policy.get(key).chunk_id),
+            )
         self.cpu.release_idle(key)
         self.failed_writes.pop(key, None)
         if key not in self.files:
@@ -1070,8 +1092,21 @@ class LayerTierCache:
         self.writing.update(keys)
         job = self.owner.create_store_job(keys, context)
         self.fs.submit_store(job)
+        if (trace := self.allocation_trace) is not None:
+            for k in keys:
+                trace.emit("ssd_write", key=k.hex(), job=job.job_id)
 
     def complete_io(self, job: TransferJob, result: JobResult) -> None:
+        if (trace := self.allocation_trace) is not None:
+            for k in job.keys:
+                trace.emit(
+                    "ssd_receipt",
+                    key=k.hex(),
+                    job=job.job_id,
+                    promotion=job.is_promotion,
+                    success=result.success,
+                    partial=k in (result.successful_keys or ()),
+                )
         if job.is_promotion:
             self.reading.difference_update(job.keys)
             loaded = job.keys if result.success else result.successful_keys or ()
@@ -1149,12 +1184,13 @@ class LayerTierCache:
         for key in list(idle):
             if key in protected:
                 continue
-            if key in self.files or survives(key):
-                if key in self.files and not survives(key) and key not in retiring:
+            on_gpu = survives(key)
+            if key in self.files or on_gpu:
+                if key in self.files and not on_gpu and key not in retiring:
                     self.counts["cpu_to_ssd"] += 1
                 else:
                     self.counts["cpu_duplicate"] += 1
-                self.discard_cpu(key)
+                self.discard_cpu(key, reason="gpu_copy" if on_gpu else "ssd_copy")
                 self.counts["cpu_released"] += 1
                 needed -= 1
                 if not needed:
@@ -1199,6 +1235,12 @@ class LayerTierCache:
                 raise OSError("Previous SSD write failed, CPU retained")
             for key in selected:
                 digest = self.files[key]
+                if (trace := self.allocation_trace) is not None:
+                    trace.emit(
+                        "last_copy",
+                        key=key.hex(),
+                        digest=digest.hex() if digest is not None else None,
+                    )
                 self.discard_file(key)
                 self.record_loss(key, digest=digest)
             if selected and self.eviction_callback is not None:

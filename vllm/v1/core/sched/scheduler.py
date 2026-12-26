@@ -37,6 +37,7 @@ from vllm.v1.core.encoder_cache_manager import (
 )
 from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
 from vllm.v1.core.kv_cache_manager import (
+    AllocationTrace,
     KVCacheBlocks,
     KVCacheManager,
     LayerAllocation,
@@ -486,6 +487,19 @@ class Scheduler(SchedulerInterface):
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
 
+    def set_allocation_trace(self, trace: AllocationTrace | None) -> None:
+        """Attach diagnostics only to the synchronous tiered test path."""
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+        manager = self.kv_cache_manager
+        if self.layer_connector is None or manager.layer_allocation is None:
+            raise ValueError("Allocation tracing requires tiered restore")
+        self.layer_connector.scheduler.layers.cache.allocation_trace = trace
+        manager.allocation_trace = trace
+        for group in manager.coordinator.single_type_managers:
+            if isinstance(group, MambaManager):
+                group.trace_totals = trace.linear if trace is not None else None
+
     def _bind_layer_lookup(self) -> None:
         assert self.layer_connector is not None
         self.layer_lookup = self.layer_connector.joint_lookup()
@@ -645,6 +659,9 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        trace = self.kv_cache_manager.allocation_trace
+        if trace is not None:
+            trace.step = self.current_step
         recovery = self.layerwise_recovery
         if recovery is not None and recovery.active is not None:
             # The lease owns a waiting request, independent of normal request
@@ -839,6 +856,8 @@ class Scheduler(SchedulerInterface):
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
                     ):
+                        if trace is not None:
+                            trace.emit("await_release")
                         break
 
                     # The request cannot be scheduled.
@@ -853,6 +872,8 @@ class Scheduler(SchedulerInterface):
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
+                        if trace is not None:
+                            trace.emit("deferred", victim=preempted_req.request_id)
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -883,11 +904,25 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running.pop()
 
+                    if trace is not None:
+                        free_before = (
+                            self.kv_cache_manager.block_pool.get_num_free_blocks()
+                        )
+                        position = preempted_req.num_computed_tokens
                     self._preempt_request(
                         preempted_req,
                         scheduled_timestamp,
                         drop_stale_output=self.requires_kv_delivery,
                     )
+                    if trace is not None:
+                        trace.emit(
+                            "preempt",
+                            requester=request.request_id,
+                            victim=preempted_req.request_id,
+                            position=position,
+                            released=self.kv_cache_manager.block_pool.get_num_free_blocks()
+                            - free_before,
+                        )
                     preempted_reqs.append(preempted_req)
                     if preempted_req == request:
                         # No more request to preempt. Cannot schedule this request.
@@ -1415,6 +1450,12 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 self.running.append(request)
+                if trace is not None:
+                    trace.emit(
+                        "admit",
+                        prefix=num_computed_tokens,
+                        preemptions=request.num_preemptions,
+                    )
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
