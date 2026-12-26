@@ -7736,6 +7736,67 @@ def test_tier_peak_restore_checks_before_promotion(tier_scheduler, monkeypatch):
     layers.cache.fs.drain_jobs()
 
 
+@pytest.mark.parametrize("count,distance", [(2, 100), (3, 4), (7, 16)])
+def test_tier_wait_reuses_completed_decoder_space(pressure_scheduler, count, distance):
+    """Budget each active decoder, then advance as earlier peers finish."""
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, layers = pressure_scheduler
+    manager = scheduler.kv_cache_manager
+    recovery = LayerwiseCacheRecovery(
+        manager,
+        scheduler.layer_lookup,
+        layers,
+        8192,
+        peak_admission=True,
+        resume_prefill=True,
+        cold_prefill="wait",
+    )
+    scheduler.layerwise_recovery = recovery
+    init_none_hash(sha256)
+    peers = []
+    for i in range(count):
+        cols = 78 // count - 3 + int(i < 78 % count)
+        peer = Request(
+            f"peer-{i}",
+            [10 + i] * (cols * 784 - distance),
+            SamplingParams(max_tokens=26),
+            None,
+            block_hasher=get_request_block_hasher(784, sha256),
+        )
+        peers.append(peer)
+        scheduler.add_request(peer)
+        for _ in range(12):
+            _pressure_step(scheduler)
+            if peer.num_output_tokens:
+                break
+        assert peer.num_output_tokens == 1
+
+    long = _pressure_request("long", 118208, 1)
+    scheduler.add_request(long)
+    chunks = []
+    for _ in range(64):
+        work = _pressure_step(scheduler).num_scheduled_tokens
+        if "long" in work:
+            assert len(work) > 1
+            chunks.append(work["long"])
+        if long.is_finished() and all(p.is_finished() for p in peers):
+            break
+    assert long.is_finished() and all(p.is_finished() for p in peers)
+    assert not any(p.num_preemptions for p in [long, *peers])
+    assert chunks == [7840] * 15 + [608]
+    assert recovery.stats["bounded_prefills"] == 1
+    gate = next(
+        e
+        for e in manager.allocation_trace.rows
+        if e["event"] == "sequence" and e["request"] == "long"
+    )
+    if distance == 16:
+        assert gate["reserved"] == 64 * count
+    assert recovery.window is None and recovery.paused is None
+    assert layers.pool.get_num_free_blocks() == 3712
+
+
 def test_tier_peak_reserves_for_earlier_prefill(pressure_scheduler):
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
 

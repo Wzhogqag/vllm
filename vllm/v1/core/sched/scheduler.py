@@ -812,7 +812,7 @@ class Scheduler(SchedulerInterface):
                 )
             if recovery is not None and recovery.window is not None:
                 num_new_tokens = recovery.limit_chunk(
-                    request, num_new_tokens, num_scheduled_tokens
+                    request, num_new_tokens, num_scheduled_tokens, self.running
                 )
 
             # Schedule encoder inputs.
@@ -1398,11 +1398,13 @@ class Scheduler(SchedulerInterface):
                         not num_computed_tokens
                         and not load_kv_async
                         and not self._inflight_prefills
-                        and len(self.running) == 1
-                        and self.running[0].request_id in num_scheduled_tokens
+                        and self.running
+                        and all(
+                            p.request_id in num_scheduled_tokens for p in self.running
+                        )
                     ):
                         prefill_limit, whole_decode = recovery.cold_limit(
-                            request, self.running[0], num_new_tokens
+                            request, self.running, num_new_tokens
                         )
                         if prefill_limit is not None:
                             reserved_blocks = whole_decode
@@ -1453,7 +1455,7 @@ class Scheduler(SchedulerInterface):
                 self._retry_gpu.discard(request)
                 if prefill_limit is not None:
                     assert recovery is not None
-                    recovery.window = request, self.running[0], prefill_limit
+                    recovery.window = request, prefill_limit
                     recovery.stats["bounded_prefills"] += 1
                 if paused is not None:
                     # The normal allocator touched the exact source rows.

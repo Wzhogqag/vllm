@@ -215,7 +215,7 @@ class LayerwiseCacheRecovery:
                 "Cold prefill requires full, or wait/aligned with peak admission"
             )
         self.cold_prefill = cold_prefill
-        self.window: tuple[Request, Request, int] | None = None
+        self.window: tuple[Request, int] | None = None
         if (peak_admission or resume_prefill) and any(
             isinstance(g.kv_cache_spec, MambaSpec)
             and g.kv_cache_spec.num_prefill_checkpoint_blocks
@@ -338,11 +338,11 @@ class LayerwiseCacheRecovery:
         return point
 
     def cold_limit(
-        self, request: Request, peer: Request, first: int
+        self, request: Request, peers: list[Request], first: int
     ) -> tuple[int | None, int]:
-        """Opt-in alternative to waiting for a decoder before starting.
+        """Opt-in alternative to waiting for every decoder before starting.
 
-        Reserve the decoder all the way to its output cap. The prefill may
+        Reserve each decoder all the way to its output cap. The prefill may
         only use the remaining columns, and only until its next legal stop.
         No restoration, repair or competing prefill uses this exception.
         """
@@ -354,12 +354,13 @@ class LayerwiseCacheRecovery:
             or request.mm_features
             or request.prompt_embeds is not None
             or request.num_output_tokens
-            or not peer.num_output_tokens
+            or not peers
+            or any(not p.num_output_tokens for p in peers)
             or not 0 < first < request.num_tokens
             or first % self.block_size
         ):
             return None, 0
-        reserve = self.peer_reservation(peer, peer.max_tokens)
+        reserve = sum(self.peer_reservation(p, p.max_tokens) for p in peers)
         full = len(self.groups) - len(self.linear)
         if not full:
             return None, 0
@@ -375,18 +376,41 @@ class LayerwiseCacheRecovery:
         return None, 0
 
     def limit_chunk(
-        self, request: Request, count: int, scheduled: dict[str, int]
+        self,
+        request: Request,
+        count: int,
+        scheduled: dict[str, int],
+        running: list[Request],
     ) -> int:
         window = self.window
         if window is None or request is not window[0]:
             return count
-        _, peer, end = window
-        if peer.request_id not in scheduled:
-            # Never idle on a peer that's itself unable to make progress.
+        _, end = window
+        peers = [p for p in running if p is not request]
+        if not any(p.request_id in scheduled for p in peers):
+            # Never idle if nobody else can make progress.
             self.window = None
             return count
         remaining = end - request.num_computed_tokens
         assert remaining >= 0
+        if count <= remaining:
+            return count
+        # A decoder may have finished or crossed a column since admission.
+        # Recompute from physical occupancy at the first constrained chunk.
+        reserved = sum(self.peer_reservation(p, p.max_tokens) for p in peers)
+        gap = (
+            self.peer_reservation(request, 0)
+            + reserved
+            + self.manager.watermark_blocks
+            - self.pool.get_num_free_blocks()
+        )
+        if gap <= 0:
+            self.window = None
+            return count
+        full = len(self.groups) - len(self.linear)
+        cols = cdiv(request.num_tokens, self.block_size) - cdiv(gap, full)
+        remaining = max(0, cols * self.block_size - request.num_computed_tokens)
+        self.window = request, request.num_computed_tokens + remaining
         if count <= remaining:
             return count
         size = remaining if self.cold_prefill == "aligned" else 0
@@ -396,7 +420,9 @@ class LayerwiseCacheRecovery:
             trace.emit(
                 event,
                 owner=request.request_id,
-                peer=peer.request_id,
+                peers=[p.request_id for p in peers],
+                reserved=reserved,
+                gap=gap,
                 prefix=request.num_computed_tokens,
                 proposed=count,
                 granted=size,
@@ -915,10 +941,7 @@ class LayerwiseCacheRecovery:
         self.active = None
 
     def forget(self, request_id: str) -> None:
-        if self.window is not None and request_id in (
-            self.window[0].request_id,
-            self.window[1].request_id,
-        ):
+        if self.window is not None and self.window[0].request_id == request_id:
             self.window = None
         self.completed.pop(request_id, None)
         if self.paused is not None and self.paused.owner.request_id == request_id:
