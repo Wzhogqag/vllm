@@ -385,6 +385,17 @@ class Scheduler(SchedulerInterface):
             self.layer_connector = self.connector
             self._bind_layer_lookup()
 
+        controls = {
+            key: opts.get(key, False) if isinstance(opts, dict) else False
+            for key in ("hybrid_peak_admission", "hybrid_resume_prefill")
+        }
+        if any(not isinstance(flag, bool) for flag in controls.values()):
+            raise ValueError("Hybrid prefill controls must be booleans")
+        cold_prefill = (
+            opts.get("hybrid_cold_prefill", "full")
+            if isinstance(opts, dict)
+            else "full"
+        )
         if recovery_enabled(vllm_config):
             validate_recovery_config(vllm_config, kv_cache_config)
             assert self.layer_lookup is not None
@@ -394,7 +405,12 @@ class Scheduler(SchedulerInterface):
                 self.layer_lookup,
                 self.layer_connector.scheduler.layers,
                 self.max_num_scheduled_tokens,
+                peak_admission=controls["hybrid_peak_admission"],
+                resume_prefill=controls["hybrid_resume_prefill"],
+                cold_prefill=cold_prefill,
             )
+        elif any(controls.values()) or cold_prefill != "full":
+            raise ValueError("Hybrid prefill controls require layerwise cache recovery")
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -794,6 +810,10 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+            if recovery is not None and recovery.window is not None:
+                num_new_tokens = recovery.limit_chunk(
+                    request, num_new_tokens, num_scheduled_tokens
+                )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -859,6 +879,11 @@ class Scheduler(SchedulerInterface):
                         if trace is not None:
                             trace.emit("await_release")
                         break
+
+                    if recovery is not None and recovery.paused is not None:
+                        # Saved progress must never force another preemption.
+                        recovery.release_pause("running_pressure")
+                        continue
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
@@ -1048,6 +1073,7 @@ class Scheduler(SchedulerInterface):
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
                 restore = None
+                paused = None
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1057,7 +1083,12 @@ class Scheduler(SchedulerInterface):
                             request_queue.pop_request()
                             step_skipped_waiting.prepend_request(request)
                             continue
-                        if request in self._retry_gpu:
+                        if recovery is not None and recovery.paused is not None:
+                            paused = recovery.resume(request)
+                        if paused is not None:
+                            new_computed_blocks = paused.rows
+                            num_new_local_computed_tokens = paused.end
+                        elif request in self._retry_gpu:
                             (
                                 new_computed_blocks,
                                 num_new_local_computed_tokens,
@@ -1081,7 +1112,12 @@ class Scheduler(SchedulerInterface):
                                     restore.tokens
                                     if restore
                                     else num_new_local_computed_tokens,
-                                    reserved=self._inflight_prefill_reserved_blocks()
+                                    reserved=self._prefill_reservation(
+                                        request,
+                                        restore.tokens
+                                        if restore
+                                        else num_new_local_computed_tokens,
+                                    )
                                     + (
                                         self.kv_cache_manager.watermark_blocks
                                         if self.running
@@ -1343,7 +1379,34 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
-                if load_kv_async:
+                peak_extra = None
+                prefill_limit = None
+                if recovery is not None and (
+                    recovery.peak_admission or paused is not None
+                ):
+                    reserved_blocks = self._prefill_reservation(
+                        request, num_computed_tokens, paused is not None
+                    )
+                    peak_extra = recovery.extra_states(
+                        request,
+                        num_computed_tokens,
+                        num_new_tokens,
+                        new_computed_blocks,
+                        paused is not None,
+                    )
+                    if (
+                        not num_computed_tokens
+                        and not load_kv_async
+                        and not self._inflight_prefills
+                        and len(self.running) == 1
+                        and self.running[0].request_id in num_scheduled_tokens
+                    ):
+                        prefill_limit, whole_decode = recovery.cold_limit(
+                            request, self.running[0], num_new_tokens
+                        )
+                        if prefill_limit is not None:
+                            reserved_blocks = whole_decode
+                elif load_kv_async:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations), to
@@ -1363,6 +1426,8 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                     restore=restore,
+                    peak_extra=peak_extra,
+                    prefill_limit=prefill_limit,
                 )
 
                 if new_blocks is None:
@@ -1386,6 +1451,15 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 self._retry_gpu.discard(request)
+                if prefill_limit is not None:
+                    assert recovery is not None
+                    recovery.window = request, self.running[0], prefill_limit
+                    recovery.stats["bounded_prefills"] += 1
+                if paused is not None:
+                    # The normal allocator touched the exact source rows.
+                    # Transfer ownership before dropping the private pin.
+                    assert recovery is not None
+                    recovery.release_pause("resumed")
                 if restore:
                     assert self.layer_connector is not None
                     self.layer_connector.update_state_after_alloc(
@@ -1707,6 +1781,15 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        if self.layerwise_recovery is not None:
+            self.layerwise_recovery.window = None
+        if (
+            not drop_stale_output
+            and self.layerwise_recovery is not None
+            and self.layerwise_recovery.resume_prefill
+            and self._request_blocks_can_be_freed(request)
+        ):
+            self.layerwise_recovery.pause(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._inflight_prefills.discard(request)
@@ -2947,9 +3030,13 @@ class Scheduler(SchedulerInterface):
             # persistent batch in the model runner.
             self.prev_step_scheduled_req_ids.clear()
 
+        if self.layerwise_recovery is not None:
+            self.layerwise_recovery.release_pause("reset")
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_successful and self.layerwise_recovery is not None:
             self.layerwise_recovery.history.clear()
+            self.layerwise_recovery.completed.clear()
+            self.layerwise_recovery.window = None
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
@@ -3054,6 +3141,8 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.layerwise_recovery is not None:
+            self.layerwise_recovery.release_pause("shutdown")
         if self.layerwise_recovery is not None and self.layerwise_recovery.active:
             self.layerwise_recovery.forget(
                 self.layerwise_recovery.active.request.request_id
@@ -3149,6 +3238,27 @@ class Scheduler(SchedulerInterface):
             num_local_computed_tokens=request.num_computed_tokens,
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
+        )
+
+    def _prefill_reservation(
+        self, request: Request, prefix: int, resuming: bool = False
+    ) -> int:
+        recovery = self.layerwise_recovery
+        if recovery is None or not (recovery.peak_admission or resuming):
+            return self._inflight_prefill_reserved_blocks()
+        size = recovery.block_size
+        chunk = recovery.max_chunk_tokens
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        if 0 < threshold < chunk:
+            chunk = max(size, threshold // size * size)
+        # Count the final unaligned tail exactly once. Stops at a shared
+        # junction or smaller token budgets can still add extra steps.
+        cols, tail = divmod(request.num_tokens - prefix, size)
+        steps = (cols * size + chunk - 1) // chunk + int(bool(tail))
+        return sum(
+            recovery.peer_reservation(peer, steps)
+            for peer in self._inflight_prefills.union(self.running)
+            if peer is not request
         )
 
     def _inflight_prefill_reserved_blocks(self) -> int:

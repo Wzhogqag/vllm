@@ -2057,6 +2057,9 @@ class LayerOffload:
         self.pins: dict[int, list[KVCacheBlock]] = {}
         self.queue_prefix: list[KVCacheBlock] = []
         self.victims: list[tuple[KVCacheBlock, OffloadKey]] = []
+        # Optional weak references to one paused prefill's immutable Full
+        # pages. A store does not invalidate them, a committed reuse does.
+        self.resume_watch: set[int] | None = None
 
     def lookup_end(self, key: BlockHashWithGroupId) -> int | None:
         return self.cache.lookup_end(OffloadKey(key))
@@ -2339,6 +2342,8 @@ class LayerOffload:
         for page, key in self.victims:
             if page.block_hash == key:
                 continue
+            if self.resume_watch is not None:
+                self.resume_watch.discard(page.block_id)
             if (trace := self.cache.allocation_trace) is not None:
                 trace.emit("gpu_reused", key=key.hex(), gpu=page.block_id)
             counts["gpu_released"] += 1

@@ -39,7 +39,9 @@ from vllm.v1.request import Request
 pytestmark = pytest.mark.cpu_test
 
 
-def _layer_manager(batched, ordered=False, order=None, size=4):
+def _layer_manager(
+    batched, ordered=False, order=None, size=4, *, slots=128, columns=16
+):
     full = FullAttentionSpec(
         block_size=size, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
@@ -51,7 +53,7 @@ def _layer_manager(batched, ordered=False, order=None, size=4):
         mamba_cache_mode="align",
     )
     config = KVCacheConfig(
-        num_blocks=129,
+        num_blocks=slots + 1,
         kv_cache_tensors=[],
         hybrid_per_layer=batched,
         layer_ordered_release=ordered,
@@ -62,7 +64,10 @@ def _layer_manager(batched, ordered=False, order=None, size=4):
         prefix_cache_retention_interval=0,
     )
     return KVCacheManager(
-        config, max_model_len=16 * size, scheduler_block_size=size, hash_block_size=size
+        config,
+        max_model_len=columns * size,
+        scheduler_block_size=size,
+        hash_block_size=size,
     )
 
 
@@ -1276,3 +1281,80 @@ def test_repair_multichunk_permuted_groups(missing, end, mismatch):
     assert not cache.lost
     assert manager.get_joint_blocks(req, lookup)[3].tokens == 28
     assert recovery.stats["repair_layer_tokens"] == 28 * end
+
+
+@pytest.mark.parametrize(
+    "step, length, done, held, expected_gap",
+    [
+        (22553, 21376, 19600, 3696, 16),
+        (23375, 6144, 5488, 3680, 32),
+        (24012, 63296, 54880, 3584, 32),
+        (25146, 103744, 101920, 3696, 16),
+        (25214, 103744, 101920, 3712, 32),
+        (37062, 42048, 39984, 3712, 32),
+        (46843, 84160, 78400, 3632, 32),
+        (46891, 84160, 78400, 3632, 32),
+        (68381, 53888, 47040, 3600, 16),
+        (68411, 53888, 47040, 3600, 16),
+        (111442, 118208, 109760, 3584, 32),
+    ],
+)
+def test_tier_peak_pressure_snapshots(step, length, done, held, expected_gap, tmp_path):
+    """Freeze peers at the observed occupancy. This is not historical telemetry."""
+    import json
+
+    from vllm.v1.core.kv_cache_manager import AllocationTrace
+
+    manager = _layer_manager(True, False, range(64), 784, slots=3712, columns=180)
+    pool = manager.block_pool
+    req = Request(str(step), [7] * length, SamplingParams(max_tokens=1), None)
+    req.block_hashes = [BlockHash(i.to_bytes(32, "big")) for i in range(length // 784)]
+    # A single step has no input state. Later steps have two live states.
+    own = done // 784 * 16 + (48 if done <= 7840 else 96)
+    peer = pool.get_new_blocks(held - own)
+    trace = AllocationTrace(256)
+    manager.allocation_trace = trace
+    for group in manager.coordinator.single_type_managers:
+        if isinstance(group, MambaManager):
+            group.trace_totals = trace.linear
+    first = min(done, 7840)
+    assert manager.allocate_slots(req, first, peak_extra=48) is None
+    assert manager.allocate_slots(req, first, full_sequence_must_fit=True) is not None
+    req.num_computed_tokens = first
+    while req.num_computed_tokens < done:
+        manager.new_step_starts()
+        n = min(7840, done - req.num_computed_tokens)
+        assert manager.allocate_slots(req, n) is not None
+        req.num_computed_tokens += n
+    assert 3712 - pool.get_num_free_blocks() == held
+    manager.new_step_starts()
+    end = min(done + 7840, length // 784 * 784)
+    if end == done:
+        end = length
+    assert manager.allocate_slots(req, end - done) is None
+    failed = trace.rows[-1]
+    assert failed["event"] == "step_budget" and failed["gap"] == expected_gap
+    assert failed["released"] == (0 if done <= 7840 else 48)
+    gates = [e for e in trace.rows if e["event"] == "sequence"]
+    assert gates[0]["gap"] > 0 and gates[1]["gap"] == 0
+    (tmp_path / "snapshot.json").write_text(
+        json.dumps(
+            dict(
+                step=step,
+                held=held,
+                done=done,
+                peer=len(peer),
+                next_tokens=end - done,
+                peak=gates[0],
+                old=gates[1],
+                failed=failed,
+            )
+        )
+    )
+    # A release of exactly the shortage suffices. Do not free old states twice.
+    pool.free_blocks(peer[:expected_gap])
+    assert manager.allocate_slots(req, end - done) is not None
+    assert pool.get_num_free_blocks() == 0
+    manager.free(req)
+    pool.free_blocks(peer[expected_gap:])
+    assert pool.get_num_free_blocks() == 3712

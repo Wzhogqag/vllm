@@ -3824,6 +3824,7 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
 
 def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler = object.__new__(Scheduler)
+    scheduler.layerwise_recovery = None
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
@@ -7385,3 +7386,421 @@ def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
     assert not layers.scheduler.has_pending_push_work()
     assert layers.pool.get_num_free_blocks() == 128
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+
+
+@pytest.fixture
+def pressure_scheduler(tmp_path):
+    """27B page counts with tiny CPU-only payloads. No model or device."""
+    from transformers import OPTConfig
+
+    from tests.v1.core.test_single_type_kv_cache_manager import _layer_manager
+    from vllm.distributed.kv_transfer.kv_connector.v1 import offloading_connector as off
+    from vllm.v1.core.kv_cache_manager import AllocationTrace
+    from vllm.v1.kv_cache_interface import KVCacheTensor
+
+    OPTConfig(
+        architectures=["OPTForCausalLM"], max_position_embeddings=131072
+    ).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=8,
+        enable_prefix_caching=True,
+        block_size=784,
+        max_model_len=131072,
+        max_num_batched_tokens=8192,
+    )
+    manager = _layer_manager(True, True, range(64), 784, slots=3712, columns=168)
+    # Per-layer layout overlays every group on the same physical pool.
+    config = manager.kv_cache_config
+    for group in config.kv_cache_groups:
+        page = group.kv_cache_spec.page_size_bytes
+        config.kv_cache_tensors.append(
+            KVCacheTensor(config.num_blocks * page, group.layer_names, page, page)
+        )
+    cfg = scheduler.vllm_config
+    cfg.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "blocks_per_chunk": 1,
+            "cpu_bytes_to_use": 4096 * 8192,
+            "hybrid_ssd_bytes": 4096 * 8192,
+            "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+        },
+    )
+    connector = off.OffloadingConnector(
+        cfg, off.KVConnectorRole.SCHEDULER, manager.kv_cache_config
+    )
+    try:
+        scheduler.connector = scheduler.layer_connector = connector
+        scheduler.kv_cache_manager = manager
+        scheduler.kv_cache_config = manager.kv_cache_config
+        scheduler.log_stats = False
+        scheduler.need_mamba_block_aligned_split = True
+        scheduler.cache_config.block_size = 784
+        connector.bind_kv_cache_manager(manager)
+        scheduler._bind_layer_lookup()
+        scheduler.set_allocation_trace(AllocationTrace(20000))
+        yield scheduler, connector.scheduler.layers
+    finally:
+        scheduler.shutdown()
+
+
+def _pressure_request(name, length, outputs):
+    from vllm.v1.core.kv_cache_utils import BlockHash
+
+    req = Request(
+        name,
+        [1 if name == "long" else 2] * length,
+        SamplingParams(max_tokens=outputs),
+        None,
+    )
+    req.block_hashes = [BlockHash(sha256((name, i))) for i in range(length // 784)]
+    return req
+
+
+def _pressure_step(scheduler):
+    """Acknowledge the scheduled prefill, decode and any simulated DMA."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+
+    out = scheduler.schedule()
+    active = [scheduler.requests[rid] for rid in out.num_scheduled_tokens]
+    jobs = out.kv_connector_metadata.store_jobs
+    assert not out.kv_connector_metadata.load_jobs
+    result = create_model_runner_output(
+        active,
+        token_id=3,
+        kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+            completed_jobs=dict.fromkeys(jobs, 1)
+        )
+        if jobs
+        else None,
+    )
+    result.sampled_token_ids = [[] if req.is_prefill_chunk else [3] for req in active]
+    scheduler.update_from_output(out, result)
+    return out
+
+
+@pytest.mark.parametrize(
+    "peak,resume,cold",
+    [
+        (False, False, "full"),
+        (False, True, "full"),
+        (True, False, "full"),
+        (True, True, "full"),
+        (True, True, "wait"),
+        (True, True, "aligned"),
+    ],
+)
+def test_tier_peak_and_resume_27b(pressure_scheduler, peak, resume, cold, tmp_path):
+    import json
+
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, layers = pressure_scheduler
+    manager = scheduler.kv_cache_manager
+    recovery = LayerwiseCacheRecovery(
+        manager,
+        scheduler.layer_lookup,
+        layers,
+        8192,
+        peak_admission=peak,
+        resume_prefill=resume,
+        cold_prefill=cold,
+    )
+    scheduler.layerwise_recovery = recovery
+    a = _pressure_request("peer", 58304, 17)
+    b = _pressure_request("long", 118208, 1)
+    scheduler.add_request(a)
+    for _ in range(12):
+        _pressure_step(scheduler)
+        if a.num_output_tokens:
+            break
+    assert a.num_output_tokens == 1
+    scheduler.add_request(b)
+    steps = []
+    for i in range(100):
+        out = _pressure_step(scheduler)
+        steps.append(
+            dict(
+                step=i + 1,
+                count=out.num_scheduled_tokens.get("long", 0),
+                active=list(out.num_scheduled_tokens),
+                used=3712 - layers.pool.get_num_free_blocks(),
+                position=b.num_computed_tokens,
+                preemptions=b.num_preemptions,
+            )
+        )
+        if b.is_finished():
+            break
+    trace = manager.allocation_trace
+    events = [
+        row
+        for row in trace.rows
+        if row["event"]
+        in (
+            "preempt",
+            "paused",
+            "resumed",
+            "admit",
+            "sequence",
+            "step_budget",
+            "pause_discarded",
+            "wait_peer",
+            "short_chunk_proposed",
+        )
+        and row.get("owner", row["request"]) == "long"
+    ]
+    (tmp_path / "peak.json").write_text(
+        json.dumps(
+            dict(
+                peak=peak,
+                resume=resume,
+                cold=cold,
+                steps=steps,
+                events=events,
+                stats=recovery.stats,
+            ),
+            indent=2,
+        )
+    )
+    assert b.is_finished()
+    assert a.is_finished()
+    assert layers.pool.get_num_free_blocks() == 3712
+    assert not recovery.completed and not recovery.paused and not layers.resume_watch
+    assert b.num_preemptions == int(not peak)
+    assert events[0]["required"] == (2512 if peak and cold == "full" else 2464)
+    assert events[0]["available"] == 2464
+    assert events[0]["overlap"] == (48 if peak else None)
+    if cold != "full":
+        assert events[0]["length"] == 116032
+        assert steps[13]["position"] == 109760 and steps[13]["used"] == 3584
+        # The first attempt needs a pressure backup before it can write.
+        assert steps[14]["count"] == 0
+        assert steps[15]["count"] == (6272 if cold == "aligned" else 0)
+        # Empty DMA-only steps can precede both remaining forwards.
+        assert [s["count"] for s in steps[16:] if s["count"]] == [
+            1568 if cold == "aligned" else 7840,
+            608,
+        ]
+        assert recovery.stats["wait_peer"] == (0 if cold == "aligned" else 2)
+        assert recovery.window is None
+    elif peak:
+        assert events[0]["gap"] == 48
+        assert not any(step["count"] for step in steps[:16])
+    else:
+        assert steps[13]["position"] == 109760 and steps[13]["used"] == 3584
+        failed = next(e for e in events if e["event"] == "step_budget" and e["gap"])
+        assert failed["gap"] == 32
+        assert [e["position"] for e in events if e["event"] == "preempt"] == [109760]
+    assert recovery.stats["resumed_tokens"] == (109760 if resume and not peak else 0)
+    assert sum(step["count"] for step in steps) == (
+        118208 if peak or resume else 227968
+    )
+
+
+@pytest.mark.parametrize(
+    "action",
+    ["cancel", "reset", "changed", "reuse", "unfinished", "replaced", "shutdown"],
+)
+def test_tier_pause_lifetime(pressure_scheduler, action):
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+    from vllm.v1.kv_offload.base import OffloadKey
+
+    scheduler, layers = pressure_scheduler
+    manager, pool = scheduler.kv_cache_manager, layers.pool
+    recovery = LayerwiseCacheRecovery(
+        manager, scheduler.layer_lookup, layers, 8192, resume_prefill=True
+    )
+    scheduler.layerwise_recovery = recovery
+    req = _pressure_request("long", 18831, 1)
+    scheduler.add_request(req)
+    if action == "unfinished":
+        scheduler.schedule()
+        assert req.num_computed_tokens > 0 and req.num_in_flight_tokens > 0
+        recovery.pause(req)
+        assert recovery.paused is None
+        return
+    _pressure_step(scheduler)
+    assert scheduler.running.pop() is req
+    scheduler._preempt_request(req, 1.0)
+    assert pool.get_num_free_blocks() == 3712 - 48
+    assert recovery.paused and recovery.paused.end == 7840
+    assert len(layers.resume_watch) == 160
+    assert all(p.block_hash is None for p in recovery.paused.states)
+    other = _pressure_request("peer", 18831, 1)
+    assert recovery.resume(other) is None
+    assert manager.get_computed_blocks(req)[1] == 0
+    if action == "reset":
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+    elif action == "changed":
+        req.block_hashes[0] = other.block_hashes[0]
+        assert recovery.resume(req) is None
+    elif action == "reuse":
+        # Simulate reallocation followed by production of the same key.
+        # The physical ID/key pair alone must not pass the resume check.
+        page = recovery.paused.rows.blocks[3][0]
+        key = page.block_hash
+        duplicate = pool.get_new_blocks(1)[0]
+        pool._insert_block_hash(key, duplicate, 784)
+        pool.evict_blocks({page.block_id})
+        layers.victims = [(page, OffloadKey(key))]
+        layers.committed()
+        pool._insert_block_hash(key, page, 784)
+        pool.free_blocks([duplicate])
+        assert recovery.resume(req) is None
+    elif action == "replaced":
+        scheduler.add_request(other)
+        assert manager.allocate_slots(other, 7840) is not None
+        other.num_computed_tokens = 7840
+        recovery.record_chunk(other, 7840)
+        recovery.pause(other)
+        manager.free(other)
+        assert recovery.resume(req) is None
+        assert recovery.resume(other) is not None
+        assert pool.get_num_free_blocks() == 3712 - 48
+        recovery.forget(other.request_id)
+    elif action == "shutdown":
+        scheduler.shutdown()
+    else:
+        scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    assert pool.get_num_free_blocks() == 3712
+    assert not recovery.paused and layers.resume_watch is None
+
+
+def test_tier_peak_credits_reclaimed_and_shared(pressure_scheduler):
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, layers = pressure_scheduler
+    manager = scheduler.kv_cache_manager
+    recovery = LayerwiseCacheRecovery(
+        manager, scheduler.layer_lookup, layers, 8192, peak_admission=True
+    )
+    scheduler.layerwise_recovery = recovery
+    req = _pressure_request("peer", 58304, 1000)
+    assert (
+        recovery.extra_states(req, 0, 58304, manager.empty_kv_cache_blocks, False) == 0
+    )
+    scheduler.add_request(req)
+    _pressure_step(scheduler)
+    assert recovery.peer_reservation(req, 0) == 65 * 16 + 48
+    _pressure_step(scheduler)
+    assert recovery.peer_reservation(req, 0) == 55 * 16
+    previous = manager.get_blocks(req.request_id).blocks[0][9]
+    layers.pool.touch([previous])
+    assert recovery.peer_reservation(req, 0) == 55 * 16 + 1
+    layers.pool.free_blocks([previous])
+    for _ in range(10):
+        _pressure_step(scheduler)
+        if req.num_output_tokens == 2:
+            break
+    assert recovery.peer_reservation(req, 16) == 0
+    assert recovery.peer_reservation(req, 495) == 64
+    scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    assert layers.pool.get_num_free_blocks() == 3712
+
+
+def test_tier_peak_restore_checks_before_promotion(tier_scheduler, monkeypatch):
+    from vllm.v1.core.kv_cache_manager import AllocationTrace
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, _ = tier_scheduler
+    manager = scheduler.kv_cache_manager
+    scheduler.layerwise_recovery = LayerwiseCacheRecovery(
+        manager,
+        scheduler.layer_lookup,
+        layers,
+        4,
+        peak_admission=True,
+    )
+    trace = AllocationTrace(120)
+    scheduler.set_allocation_trace(trace)
+    # One 5-page Full group plus 3 pairs of input/output states.
+    with monkeypatch.context() as m:
+        m.setattr(layers.pool, "get_num_free_blocks", lambda: 10)
+        out = scheduler.schedule()
+        assert not (
+            out.kv_connector_metadata.store_jobs or out.kv_connector_metadata.load_jobs
+        )
+        assert not layers.cache.reading and not layers.pins
+        first = next(e for e in trace.rows if e["event"] == "sequence")
+        assert first["required"] == 11 and first["gap"] == 1
+        assert not trace.counts["prepare"]
+    assert req.num_computed_tokens == 0
+    scheduler.schedule()
+    assert trace.counts["prepare"] == 1
+    layers.cache.fs.drain_jobs()
+
+
+def test_tier_peak_reserves_for_earlier_prefill(pressure_scheduler):
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, layers = pressure_scheduler
+    manager = scheduler.kv_cache_manager
+    scheduler.layerwise_recovery = LayerwiseCacheRecovery(
+        manager,
+        scheduler.layer_lookup,
+        layers,
+        8192,
+        peak_admission=True,
+        cold_prefill="wait",
+    )
+    scheduler.scheduler_config.long_prefill_token_threshold = 3920
+    a = _pressure_request("peer", 100352, 1)
+    b = _pressure_request("long", 100352, 1)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    out = _pressure_step(scheduler)
+    assert out.num_scheduled_tokens == {"peer": 3920}
+    gates = [e for e in manager.allocation_trace.rows if e["event"] == "sequence"]
+    assert [g["required"] for g in gates] == [2144, 2144]
+    assert gates[1]["reserved"] == 2016 and gates[1]["available"] == 1568
+    assert not scheduler.layerwise_recovery.window
+    scheduler.finish_requests(
+        [a.request_id, b.request_id], RequestStatus.FINISHED_ABORTED
+    )
+    assert layers.pool.get_num_free_blocks() == 3712
+
+
+def test_tier_pause_relinquishes_states_before_preemption(pressure_scheduler):
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, layers = pressure_scheduler
+    manager, pool = scheduler.kv_cache_manager, layers.pool
+    recovery = LayerwiseCacheRecovery(
+        manager, scheduler.layer_lookup, layers, 8192, resume_prefill=True
+    )
+    scheduler.layerwise_recovery = recovery
+    a = _pressure_request("peer", 18831, 1)
+    b = _pressure_request("long", 18831, 1)
+    scheduler.scheduler_config.long_prefill_token_threshold = 3920
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    _pressure_step(scheduler)
+    assert scheduler.running.pop() is b
+    scheduler._preempt_request(b, 1.0)
+    assert recovery.paused
+    # Next chunk of a needs 128 slots. Drop b's private 48 before preempting a.
+    pressure = pool.get_new_blocks(pool.get_num_free_blocks() - 80)
+    out = _pressure_step(scheduler)
+    # The only other 80 slots are the released Full pages of b, so
+    # acknowledge their pressure backup before a can actually advance.
+    assert not out.num_scheduled_tokens and out.kv_connector_metadata.store_jobs
+    assert not a.num_preemptions and recovery.paused is None
+    out = _pressure_step(scheduler)
+    assert out.num_scheduled_tokens == {"peer": 3920}
+    assert a.num_preemptions == 0
+    assert recovery.paused is None and layers.resume_watch is None
+    assert any(
+        t["event"] == "pause_discarded" and t["reason"] == "running_pressure"
+        for t in manager.allocation_trace.rows
+    )
+    pool.free_blocks(pressure)
+    scheduler.finish_requests(
+        [a.request_id, b.request_id], RequestStatus.FINISHED_ABORTED
+    )
+    assert pool.get_num_free_blocks() == 3712

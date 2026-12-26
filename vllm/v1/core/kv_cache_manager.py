@@ -499,6 +499,8 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         restore: LayerRestore | None = None,
+        peak_extra: int | None = None,
+        prefill_limit: int | None = None,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -520,6 +522,10 @@ class KVCacheManager:
             num_encoder_tokens: The number of encoder tokens to allocate for
                 cross-attention in encoder-decoder models(e.g., Whisper).
                 For decoder-only models, this should be 0.
+            peak_extra: For synchronous layerwise prefill only. Reserve future
+                state overlap and count peers at both gates, even for cold work.
+            prefill_limit: Optional first phase of a cold prefill. A running
+                decoder must release its slots before advancing beyond it.
             full_sequence_must_fit: Only allocate blocks if the KV cache has enough
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
@@ -646,9 +652,17 @@ class KVCacheManager:
                         if trace is not None:
                             trace.emit("source_changed", group=gid, column=col)
                         return None
-        if full_sequence_must_fit:
+        if full_sequence_must_fit or peak_extra is not None:
             # First check and fail if the full request sequence won't fit.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
+            if prefill_limit is not None:
+                assert (
+                    peak_extra is not None
+                    and restore is None
+                    and total_computed_tokens == 0
+                    and 0 < num_new_tokens <= prefill_limit < full_num_tokens
+                )
+                full_num_tokens = prefill_limit
 
             if trace is not None:
                 trace.linear.clear()
@@ -671,6 +685,9 @@ class KVCacheManager:
                     for g in restore.holes
                 )
             free = self.block_pool.get_num_free_blocks()
+            if peak_extra is not None:
+                required_blocks += peak_extra
+                free -= reserved_blocks
             if trace is not None:
                 trace.budget(
                     "sequence",
@@ -681,6 +698,7 @@ class KVCacheManager:
                     watermark=watermark_blocks,
                     prefix=total_computed_tokens,
                     length=full_num_tokens,
+                    overlap=peak_extra,
                 )
             if required_blocks > free:
                 return None

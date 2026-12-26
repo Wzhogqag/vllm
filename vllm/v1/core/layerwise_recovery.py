@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import OffloadKey
 from vllm.v1.request import Request
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
         LayerOffload,
     )
     from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 
@@ -118,6 +119,17 @@ def validate_recovery_config(config: "VllmConfig", kv: KVCacheConfig) -> None:
 
 
 @dataclass
+class PausedPrefill:
+    """One private, completed boundary. Only the recurrent states stay pinned."""
+
+    owner: Request
+    end: int
+    rows: "KVCacheBlocks"
+    hashes: tuple[BlockHash, ...]
+    states: list[KVCacheBlock]
+
+
+@dataclass
 class RepairLease:
     request: Request
     end_layer: int
@@ -150,6 +162,10 @@ class LayerwiseCacheRecovery:
         lookup: "JointBlockLookup",
         layers: "LayerOffload",
         max_chunk_tokens: int,
+        *,
+        peak_admission: bool = False,
+        resume_prefill: bool = False,
+        cold_prefill: str = "full",
     ):
         self.manager = manager
         self.pool = manager.block_pool
@@ -188,6 +204,275 @@ class LayerwiseCacheRecovery:
         self.attempted: set[str] = set()
         self.audit_callback = None
         self.stats: Counter[str] = Counter()
+        self.peak_admission = peak_admission
+        self.resume_prefill = resume_prefill
+        self.paused: PausedPrefill | None = None
+        self.completed: dict[str, tuple[int, BlockHash]] = {}
+        if cold_prefill not in ("full", "wait", "aligned") or (
+            cold_prefill != "full" and not peak_admission
+        ):
+            raise ValueError(
+                "Cold prefill requires full, or wait/aligned with peak admission"
+            )
+        self.cold_prefill = cold_prefill
+        self.window: tuple[Request, Request, int] | None = None
+        if (peak_admission or resume_prefill) and any(
+            isinstance(g.kv_cache_spec, MambaSpec)
+            and g.kv_cache_spec.num_prefill_checkpoint_blocks
+            for g in self.groups
+        ):
+            raise ValueError("Prefill controls require boundary-only Mamba states")
+
+    def _pause_event(self, event: str, point: PausedPrefill, reason: str) -> None:
+        self.stats[event] += 1
+        if (trace := self.manager.allocation_trace) is not None:
+            trace.emit(
+                event,
+                owner=point.owner.request_id,
+                prefix=point.end,
+                pinned=len(point.states),
+                reason=reason,
+            )
+
+    def release_pause(self, reason: str) -> None:
+        point = self.paused
+        if point is None:
+            return
+        self.paused = None
+        self.layers.resume_watch = None
+        self.pool.free_blocks(point.states)
+        if reason == "resumed":
+            self.stats["resumed_tokens"] += point.end
+            self._pause_event("resumed", point, reason)
+        else:
+            self._pause_event("pause_discarded", point, reason)
+
+    def pause(self, request: Request) -> None:
+        """Called by the sync scheduler only after the last worker fence."""
+        end = request.num_computed_tokens
+        cols = end // self.block_size
+        completed = self.completed.pop(request.request_id, None)
+        if (
+            not self.resume_prefill
+            or not 0 < end < request.num_prompt_tokens
+            or end % self.block_size
+            or request.num_in_flight_tokens
+            or request.num_output_tokens
+            or request.mm_features
+            or request.prompt_embeds is not None
+            or not self.manager.prefix_cache_lookup_enabled(request)
+            or len(request.block_hashes) < cols
+            or completed != (end, request.block_hashes[cols - 1])
+        ):
+            return
+        rows = []
+        states = []
+        watch = set()
+        for gid, row in enumerate(self.manager.get_blocks(request.request_id).blocks):
+            if len(row) != cols:
+                return
+            if gid in self.linear:
+                state = row[-1]
+                if state.is_null or state.ref_cnt <= 0:
+                    return
+                if state.block_hash is not None and state.block_hash != (
+                    make_block_hash_with_group_id(request.block_hashes[cols - 1], gid)
+                ):
+                    return
+                states.append(state)
+                rows.append([self.pool.null_block] * (cols - 1) + [state])
+            else:
+                for i, page in enumerate(row):
+                    if (
+                        page.is_null
+                        or page.ref_cnt <= 0
+                        or page.block_hash_num_tokens != (i + 1) * self.block_size
+                        or page.block_hash
+                        != make_block_hash_with_group_id(request.block_hashes[i], gid)
+                    ):
+                        return
+                    watch.add(page.block_id)
+                rows.append(list(row))
+        self.release_pause("replaced")
+        self.pool.touch(states)
+        self.layers.resume_watch = watch
+        self.paused = PausedPrefill(
+            request,
+            end,
+            self.manager.create_kv_cache_blocks(tuple(rows)),
+            tuple(request.block_hashes[:cols]),
+            states,
+        )
+        self._pause_event("paused", self.paused, "preempted")
+
+    def resume(self, request: Request) -> PausedPrefill | None:
+        """Never reconstruct a paused row from the token hash alone."""
+        point = self.paused
+        if point is None or point.owner is not request:
+            return None
+        watch = self.layers.resume_watch
+        if (
+            not self.manager.prefix_cache_lookup_enabled(request)
+            or tuple(request.block_hashes[: len(point.hashes)]) != point.hashes
+            or request.num_prompt_tokens <= point.end
+            or request.num_output_tokens
+            or watch is None
+        ):
+            self.release_pause("changed_request")
+            return None
+        for gid, row in enumerate(point.rows.blocks):
+            if gid in self.linear:
+                if row[-1].ref_cnt <= 0 or row[-1].is_null:
+                    self.release_pause("missing_state")
+                    return None
+                continue
+            for i, page in enumerate(row):
+                if (
+                    page.block_id not in watch
+                    or page.block_hash_num_tokens != (i + 1) * self.block_size
+                    or page.block_hash
+                    != make_block_hash_with_group_id(point.hashes[i], gid)
+                ):
+                    self.release_pause("reused_history")
+                    return None
+        return point
+
+    def cold_limit(
+        self, request: Request, peer: Request, first: int
+    ) -> tuple[int | None, int]:
+        """Opt-in alternative to waiting for a decoder before starting.
+
+        Reserve the decoder all the way to its output cap. The prefill may
+        only use the remaining columns, and only until its next legal stop.
+        No restoration, repair or competing prefill uses this exception.
+        """
+        if (
+            self.cold_prefill == "full"
+            or self.window is not None
+            or self.paused is not None
+            or request.num_preemptions
+            or request.mm_features
+            or request.prompt_embeds is not None
+            or request.num_output_tokens
+            or not peer.num_output_tokens
+            or not 0 < first < request.num_tokens
+            or first % self.block_size
+        ):
+            return None, 0
+        reserve = self.peer_reservation(peer, peer.max_tokens)
+        full = len(self.groups) - len(self.linear)
+        if not full:
+            return None, 0
+        usable = (
+            self.pool.get_num_free_blocks()
+            - self.manager.watermark_blocks
+            - reserve
+            - 2 * len(self.linear)
+        )
+        limit = (usable // full) * self.block_size
+        if first <= limit < request.num_tokens:
+            return limit, reserve
+        return None, 0
+
+    def limit_chunk(
+        self, request: Request, count: int, scheduled: dict[str, int]
+    ) -> int:
+        window = self.window
+        if window is None or request is not window[0]:
+            return count
+        _, peer, end = window
+        if peer.request_id not in scheduled:
+            # Never idle on a peer that's itself unable to make progress.
+            self.window = None
+            return count
+        remaining = end - request.num_computed_tokens
+        assert remaining >= 0
+        if count <= remaining:
+            return count
+        size = remaining if self.cold_prefill == "aligned" else 0
+        event = "short_chunk_proposed" if size else "wait_peer"
+        self.stats[event] += 1
+        if (trace := self.manager.allocation_trace) is not None:
+            trace.emit(
+                event,
+                owner=request.request_id,
+                peer=peer.request_id,
+                prefix=request.num_computed_tokens,
+                proposed=count,
+                granted=size,
+            )
+        return size
+
+    def extra_states(
+        self,
+        request: Request,
+        prefix: int,
+        first_chunk: int,
+        hits: "KVCacheBlocks",
+        resuming: bool,
+    ) -> int:
+        """Additional positions not charged by the normal full-length gate.
+
+        The base gate already pays for one destination and every idle local
+        hit. Restored inputs are paid by the restore branch. A cold multi-step
+        prefill needs two states, as does a multi-step continuation after its
+        first (shared, not reclaimable) input has been read.
+        """
+        last = cdiv(request.num_tokens, self.block_size)
+        # A zero-token asynchronous load still buys one following output
+        # column. The restored input itself is charged at the restore gate.
+        if last <= cdiv(prefix + (first_chunk or 1), self.block_size):
+            return 0
+        if prefix == 0:
+            return len(self.linear)
+        if resuming:
+            return 0
+        if request.num_computed_tokens:
+            # Just finished an asynchronous restore. The request already
+            # owns its input. A second reference prevents its retirement.
+            rows = self.manager.get_blocks(request.request_id).blocks
+            return sum(bool(rows[g]) and rows[g][-1].ref_cnt > 1 for g in self.linear)
+        return sum(
+            bool(hits.blocks[g]) and hits.blocks[g][-1].ref_cnt > 0 for g in self.linear
+        )
+
+    def peer_reservation(self, peer: Request, steps: int) -> int:
+        """Estimate from physical rows, including allocations earlier this step.
+
+        Forecast a decoder's next column over the arriving prompt's nominal
+        chunk count. Do not reserve its entire output budget. For ongoing
+        prefills reserve at least the rest of the input (also during I/O).
+        """
+        end = min(
+            self.manager.max_model_len,
+            peer.num_prompt_tokens + peer.max_tokens - 1,
+            peer.num_tokens + steps,
+        )
+        cols = cdiv(end, self.block_size)
+        needed = 0
+        rows = self.manager.get_blocks(peer.request_id).blocks
+        for gid, row in enumerate(rows):
+            extra = cols - len(row)
+            if extra <= 0:
+                continue
+            if gid not in self.linear:
+                needed += extra
+                continue
+            # Only the penultimate live state can retire before the next
+            # allocation. Never claim credit for a shared reference.
+            manager = self.manager.coordinator.single_type_managers[gid]
+            assert isinstance(manager, MambaManager)
+            prev = manager.last_state_block_idx.get(peer.request_id)
+            recyclable = (
+                prev is not None
+                and prev < len(row) - 1
+                and not row[prev].is_null
+                and row[prev].ref_cnt == 1
+            )
+            needed += int(not recyclable)
+            if extra > 1 and (not row or row[-1].ref_cnt > 1):
+                needed += 1
+        return needed
 
     def emit(self, event: str, **data) -> None:
         if self.audit_callback is not None:
@@ -207,6 +492,8 @@ class LayerwiseCacheRecovery:
         ):
             return
         key = request.block_hashes[end // self.block_size - 1]
+        if self.resume_prefill and end < request.num_prompt_tokens:
+            self.completed[request.request_id] = end, key
         start = (end - count) // self.block_size
         # Snapshot the complete sequence. Recomputing a shorter, shared
         # endpoint later must not silently change a descendant's chunking.
@@ -628,6 +915,14 @@ class LayerwiseCacheRecovery:
         self.active = None
 
     def forget(self, request_id: str) -> None:
+        if self.window is not None and request_id in (
+            self.window[0].request_id,
+            self.window[1].request_id,
+        ):
+            self.window = None
+        self.completed.pop(request_id, None)
+        if self.paused is not None and self.paused.owner.request_id == request_id:
+            self.release_pause("finished")
         self.attempted.discard(request_id)
         lease = self.active
         if lease is not None and lease.request.request_id == request_id:
