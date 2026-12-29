@@ -170,6 +170,7 @@ class LayerwiseCacheRecovery:
         resume_prefill: bool = False,
         cold_prefill: str = "full",
         verify_sources: bool = False,
+        joint_staging: bool = False,
     ):
         self.manager = manager
         self.pool = manager.block_pool
@@ -194,6 +195,7 @@ class LayerwiseCacheRecovery:
                 widths.append(spec.unpadded_page_size_bytes)
         self.layers.cache.page_bytes = tuple(widths)
         self.layers.cache.verify_sources = verify_sources
+        self.layers.joint_staging = joint_staging
         # A prefix hash identifies tokens, not the numerical history of a
         # particular cache row. Replay is a hint. Only matching bytes authorize
         # publication, even if a more recent producer used different batches.
@@ -671,6 +673,10 @@ class LayerwiseCacheRecovery:
                 return True
             if not ready:
                 self.stats["restore_fallbacks"] += 1
+                if self.layers.joint_staging:
+                    # A terminal failure must not alternate victim sets with
+                    # the ordinary path each time its DMA completes.
+                    self.attempted.add(request.request_id)
                 return False
             self.pool.touch(retained)
             allocated = []

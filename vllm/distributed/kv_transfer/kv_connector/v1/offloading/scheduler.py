@@ -2053,6 +2053,7 @@ class LayerOffload:
         ):
             raise ValueError("Layer offload needs one native chunk per aligned page")
         self.cache = LayerTierCache(manager, max_bytes)
+        self.joint_staging = False
         self.stores: dict[int, TransferJob] = {}
         self.pins: dict[int, list[KVCacheBlock]] = {}
         self.queue_prefix: list[KVCacheBlock] = []
@@ -2197,6 +2198,13 @@ class LayerOffload:
             page = page.next_free_block
         return result
 
+    def _promote(self, keys: list[OffloadKey], ctx: ReqContext, slots: int) -> None:
+        for key in keys[:slots]:
+            assert key in self.cache.files
+            if not self.manager._initiate_promotion(0, key, ctx):
+                raise RuntimeError("Reserved promotion slot lost")
+            self.cache.reading.add(key)
+
     def prepare(
         self,
         request: Request,
@@ -2258,6 +2266,10 @@ class LayerOffload:
         displaced = {k: p for p, k in victims if k not in survivors}
         missing = {k: p for k, p in displaced.items() if cache.lookup_end(k) is None}
 
+        absent = sorted(
+            (key for key in holes if not cache.in_cpu(key)),
+            key=lambda k: (get_offload_group_idx(k), cache.ends[k]),
+        )
         # Re-run the full lookup on retry, including references and capacity.
         # No GPU destinations are allocated just to wait for a disk read.
         if missing:
@@ -2284,6 +2296,20 @@ class LayerOffload:
                 retiring=displaced.keys(),
             )
             if free:
+                # Read before the last CPU slots are occupied by backups.
+                # After acknowledgement the redundant files can be reused
+                # for spill, keeping at least one non-target CPU slot.
+                if (
+                    self.joint_staging
+                    and absent
+                    and len(holes) < cache.cpu._num_chunks
+                    and len(missing) + len(absent) > free
+                ):
+                    if any(cache.policy.get(key) is not None for key in absent):
+                        return None
+                    self._promote(absent, ctx, free)
+                    cache.counts["promoted_before_backup"] += min(free, len(absent))
+                    return None
                 self._queue(
                     request.request_id, dict(islice(missing.items(), free)), store=True
                 )
@@ -2303,10 +2329,6 @@ class LayerOffload:
             # lower tiers can hold. Only the excess is lost on GPU reuse.
             assert not cache.available and not cache.cpu._get_num_free_chunks()
             assert set(cache.files).issubset(displaced)
-        absent = sorted(
-            (key for key in holes if not cache.in_cpu(key)),
-            key=lambda k: (get_offload_group_idx(k), cache.ends[k]),
-        )
         if absent:
             if any(cache.policy.get(key) is not None for key in absent):
                 return None
@@ -2319,11 +2341,7 @@ class LayerOffload:
                 retiring=displaced.keys(),
             )
             if free:
-                for key in absent[:free]:
-                    assert key in cache.files
-                    if not self.manager._initiate_promotion(0, key, ctx):
-                        raise RuntimeError("Reserved promotion slot lost")
-                    cache.reading.add(key)
+                self._promote(absent, ctx, free)
                 return None
             if self.scheduler.has_pending_push_work() or cache.reading:
                 return None

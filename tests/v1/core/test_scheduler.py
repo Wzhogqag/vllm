@@ -7238,7 +7238,8 @@ def test_tier_trace_bounded_budget_failure(tier_scheduler):
 
 @pytest.mark.parametrize("tracing", [True, False])
 @pytest.mark.parametrize("spare", [0, 2])
-def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path):
+@pytest.mark.parametrize("joint", [False, True])
+def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path, joint):
     """Two admission paths choose different victims without any GPU overwrite."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
     from vllm.v1.core.kv_cache_manager import AllocationTrace
@@ -7248,7 +7249,11 @@ def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path)
     scheduler, req, layers, sources = tier_scheduler
     cache, pool = layers.cache, layers.pool
     recovery = LayerwiseCacheRecovery(
-        scheduler.kv_cache_manager, scheduler.layer_lookup, layers, 4
+        scheduler.kv_cache_manager,
+        scheduler.layer_lookup,
+        layers,
+        4,
+        joint_staging=joint,
     )
     scheduler.layerwise_recovery = recovery
     scheduler.max_num_scheduled_tokens = 4
@@ -7274,6 +7279,7 @@ def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path)
     for k in disk:
         cache.discard_cpu(k)
     assert cache.available == spare and cache.cpu._get_num_free_chunks() == 4
+    writes_before = cache.counts["ssd_write"]
     pages = pool.get_new_blocks(128)
     retained = {0: (1, 3), 1: (2, 3), 6: (3, 0), 7: (3, 2)}
     for i, p in enumerate(pages):
@@ -7294,7 +7300,7 @@ def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path)
         meta = out.kv_connector_metadata
         assert not out.total_num_scheduled_tokens
         if meta.load_jobs:
-            assert spare == 2 and recovery.active and not meta.store_jobs
+            assert (spare == 2 or joint) and recovery.active and not meta.store_jobs
             scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
             scheduler._update_from_kv_xfer_finished(
                 KVConnectorOutput(
@@ -7333,8 +7339,13 @@ def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path)
         assert trace.snapshot()["dropped"] == 0
         scheduler.set_allocation_trace(None)
     assert not scheduler.kv_cache_manager.allocation_trace
-    if spare:
-        assert batches == [[2, 3, 4, 5]]
+    if spare or joint:
+        if joint:
+            assert cache.counts["promoted_before_backup"] == 2
+            assert cache.counts["ssd_write"] - writes_before == 2
+            assert batches == [[2, 3], [4, 5]]
+        else:
+            assert batches == [[2, 3, 4, 5]]
         assert cache.counts["ssd_read"] == 2
         assert not recovery.active and not recovery.stats["restore_fallbacks"]
         assert cache.counts["gpu_released"] == 4
