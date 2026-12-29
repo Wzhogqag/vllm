@@ -7522,6 +7522,49 @@ def test_tier_lower_restart(tier_scheduler, mode):
     assert not r.attempted and pool.get_num_free_blocks() == 128
 
 
+def test_tier_marginal_shared_cost(tier_scheduler):
+    """Protect shared history and charge a set of columns only once."""
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, _ = tier_scheduler
+    r = LayerwiseCacheRecovery(
+        scheduler.kv_cache_manager,
+        scheduler.layer_lookup,
+        layers,
+        4,
+        cost_eviction=True,
+    )
+    scheduler.layerwise_recovery = r
+    for end in (8, 16):
+        req.num_computed_tokens = end
+        r.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    assert r.path_columns == 6
+    cache = layers.cache
+    shared, also_shared, late, tail = [
+        make_block_hash_with_group_id(h, 3) for h in req.block_hashes
+    ]
+    early_state = make_block_hash_with_group_id(req.block_hashes[1], 2)
+    late_state = make_block_hash_with_group_id(req.block_hashes[3], 2)
+    # Per column, the shared page puts 8+16 positions at risk vs. 16.
+    assert cache.rank_eviction([shared, late], 1) == [late]
+    assert cache.rank_eviction([late_state, early_state], 1) == [early_state]
+    # Discarding two private Full columns costs 4*16/2 per page,
+    # whereas a single deep endpoint costs 3*16.
+    assert cache.rank_eviction([late_state, shared, tail, late], 2) == [tail, late]
+    assert cache.rank_eviction([also_shared, shared], 1) == [also_shared]
+    # A previous loss at the late endpoint reduces its marginal damage.
+    cache.record_loss(late_state, digest=b"x" * 32)
+    layers.pool.evict_blocks(
+        {layers.pool.get_cached_block(req.block_hashes[3], [2])[0].block_id}
+    )
+    assert cache.rank_eviction([early_state, late], 1) == [late]
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.reset_prefix_cache(reset_connector=True)
+    assert not r.paths and not r.path_columns
+
+
 def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
 

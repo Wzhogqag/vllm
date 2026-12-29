@@ -393,6 +393,7 @@ class Scheduler(SchedulerInterface):
                 "hybrid_verify_sources",
                 "hybrid_joint_staging",
                 "hybrid_cost_repair",
+                "hybrid_cost_eviction",
             )
         }
         if any(not isinstance(flag, bool) for flag in controls.values()):
@@ -416,6 +417,7 @@ class Scheduler(SchedulerInterface):
                 verify_sources=controls["hybrid_verify_sources"],
                 joint_staging=controls["hybrid_joint_staging"],
                 cost_repair=controls["hybrid_cost_repair"],
+                cost_eviction=controls["hybrid_cost_eviction"],
                 cold_prefill=cold_prefill,
             )
         elif any(controls.values()) or cold_prefill != "full":
@@ -3046,6 +3048,8 @@ class Scheduler(SchedulerInterface):
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_successful and self.layerwise_recovery is not None:
             self.layerwise_recovery.history.clear()
+            self.layerwise_recovery.paths.clear()
+            self.layerwise_recovery.path_columns = 0
             self.layerwise_recovery.completed.clear()
             self.layerwise_recovery.window = None
         if reset_running_requests and not reset_successful:

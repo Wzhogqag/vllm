@@ -1021,6 +1021,9 @@ class LayerTierCache:
         self.depths: tuple[int, ...] | None = None
         self.page_bytes: tuple[int, ...] | None = None
         self.verify_sources = False
+        self.rank_eviction: (
+            Callable[[list[OffloadKey], int], list[OffloadKey]] | None
+        ) = None
         self.lost: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
         self.allocation_trace: AllocationTrace | None = None
         self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
@@ -1234,7 +1237,17 @@ class LayerTierCache:
             limit = min(max_evictions, len(candidates))
             selected = eligible[:limit]
             changed = 0
-            if self.depths is not None and len(eligible) > limit:
+            if self.rank_eviction is not None and len(eligible) > limit:
+                chosen = self.rank_eviction(eligible, limit)
+                if (
+                    len(chosen) != limit
+                    or len(set(chosen)) != limit
+                    or not set(chosen).issubset(eligible)
+                ):
+                    raise ValueError("Invalid last-copy selection")
+                changed = len(set(chosen).difference(selected))
+                selected = chosen
+            elif self.depths is not None and len(eligible) > limit:
                 depths = self.depths
                 # Stable sorting preserves the fs completion LRU within a layer.
                 ordered = sorted(

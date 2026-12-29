@@ -20,7 +20,11 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, MambaSpec
-from vllm.v1.kv_offload.base import OffloadKey
+from vllm.v1.kv_offload.base import (
+    OffloadKey,
+    get_offload_block_hash,
+    get_offload_group_idx,
+)
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -173,6 +177,7 @@ class LayerwiseCacheRecovery:
         verify_sources: bool = False,
         joint_staging: bool = False,
         cost_repair: bool = False,
+        cost_eviction: bool = False,
     ):
         self.manager = manager
         self.pool = manager.block_pool
@@ -204,6 +209,9 @@ class LayerwiseCacheRecovery:
         # publication, even if a more recent producer used different batches.
         self.history: OrderedDict[BlockHash, tuple[int, ...]] = OrderedDict()
         self.history_limit = len(self.pool.blocks) * 4
+        self.paths: OrderedDict[BlockHash, tuple[BlockHash, ...]] = OrderedDict()
+        self.path_columns = 0
+        self.layers.cache.rank_eviction = self._rank_eviction if cost_eviction else None
         self.linear = {
             i
             for i, g in enumerate(self.groups)
@@ -530,6 +538,12 @@ class LayerwiseCacheRecovery:
         key = request.block_hashes[end // self.block_size - 1]
         if self.resume_prefill and end < request.num_prompt_tokens:
             self.completed[request.request_id] = end, key
+        if self.layers.cache.rank_eviction is not None:
+            path = tuple(request.block_hashes[: end // self.block_size])
+            self.path_columns += len(path) - len(self.paths.pop(key, ()))
+            self.paths[key] = path
+            while self.path_columns > self.history_limit:
+                self.path_columns -= len(self.paths.popitem(last=False)[1])
         start = (end - count) // self.block_size
         # Snapshot the complete sequence. Recomputing a shorter, shared
         # endpoint later must not silently change a descendant's chunking.
@@ -541,6 +555,69 @@ class LayerwiseCacheRecovery:
         self.history.move_to_end(key)
         if len(self.history) > self.history_limit:
             self.history.popitem(last=False)
+
+    def _rank_eviction(
+        self, eligible: list[OffloadKey], limit: int
+    ) -> list[OffloadKey]:
+        """Charge one extra replay per dependent endpoint and layer.
+
+        Estimate at the start of the eviction batch. A set of Full columns
+        in the same layer sharing the same readers requires one replay.
+        The file LRU breaks ties. Never consult future requests.
+        """
+        cache = self.layers.cache
+        readers: dict[bytes, list[BlockHash]] = {}
+        for endpoint, path in self.paths.items():
+            anchor = OffloadKey(make_block_hash_with_group_id(endpoint, self.anchor))
+            if anchor in cache.lost or self.lookup.get_cached_block(
+                endpoint, [self.anchor]
+            ):
+                for h in path:
+                    readers.setdefault(h, []).append(endpoint)
+
+        def owners(key: OffloadKey) -> tuple[BlockHash, ...]:
+            h = BlockHash(get_offload_block_hash(key))
+            if get_offload_group_idx(key) in self.linear:
+                return (h,) if h in self.paths else ()
+            return tuple(readers.get(h, ()))
+
+        damage: Counter[BlockHash] = Counter()
+        for key in cache.lost:
+            if cache.lookup_end(key) is not None:
+                continue
+            gid = get_offload_group_idx(key)
+            deps = owners(key)
+            if not deps or self.pool.get_cached_block(
+                BlockHash(get_offload_block_hash(key)), [gid]
+            ):
+                continue
+            for h in deps:
+                damage[h] = max(damage[h], self.depths[gid] + 1)
+
+        batches: dict[tuple[int, tuple[BlockHash, ...]], list[OffloadKey]] = {}
+        scores: dict[OffloadKey, float] = {}
+        for key in eligible:
+            depth = self.depths[get_offload_group_idx(key)] + 1
+            deps = owners(key)
+            if not deps:
+                # A forgotten path does not prove zero future reuse.
+                scores[key] = depth * cache.ends[key]
+            else:
+                batches.setdefault((depth, deps), []).append(key)
+        for (depth, deps), keys in batches.items():
+            cost = sum(
+                len(self.paths[h]) * self.block_size * max(0, depth - damage[h])
+                for h in deps
+            )
+            per_page = cost / min(limit, len(keys))
+            scores.update(dict.fromkeys(keys, per_page))
+        selected = sorted(eligible, key=scores.__getitem__)[:limit]
+        self.stats["cost_eviction_batches"] += 1
+        self.stats["shared_full_eligible"] += sum(
+            len(keys) for (_, deps), keys in batches.items() if len(deps) > 1
+        )
+        self.stats["shared_full_removed"] += sum(len(owners(k)) > 1 for k in selected)
+        return selected
 
     def _candidate(self, request: Request, common: int):
         """Search aligned endpoints. Absence alone never proves eviction."""
