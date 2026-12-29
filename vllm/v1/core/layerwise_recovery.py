@@ -142,6 +142,7 @@ class RepairLease:
     receiving: bool
     chunks: tuple[int, ...]
     expected: dict[tuple[int, int], bytes]
+    start: int = 0
     chunk_index: int = 0
     computed: int = 0
     in_flight: bool = False
@@ -171,6 +172,7 @@ class LayerwiseCacheRecovery:
         cold_prefill: str = "full",
         verify_sources: bool = False,
         joint_staging: bool = False,
+        cost_repair: bool = False,
     ):
         self.manager = manager
         self.pool = manager.block_pool
@@ -196,6 +198,7 @@ class LayerwiseCacheRecovery:
         self.layers.cache.page_bytes = tuple(widths)
         self.layers.cache.verify_sources = verify_sources
         self.layers.joint_staging = joint_staging
+        self.cost_repair = cost_repair
         # A prefix hash identifies tokens, not the numerical history of a
         # particular cache row. Replay is a hint. Only matching bytes authorize
         # publication, even if a more recent producer used different batches.
@@ -592,6 +595,44 @@ class LayerwiseCacheRecovery:
                     return cols, sorted(missing), local, external, chunks, expected
         return None
 
+    def _restart(
+        self,
+        request: Request,
+        chunks: tuple[int, ...],
+        end_layer: int,
+        headroom: int,
+    ) -> tuple[int, tuple[int, ...], dict[int, list[KVCacheBlock]]]:
+        """Only restart at a completed producer cut with every low input on GPU."""
+        low = [gid for gid, d in enumerate(self.depths) if d < end_layer]
+        # The initial state must not alias either of the two private destinations.
+        if headroom < sum(g in self.linear for g in low):
+            return 0, chunks, {}
+        hashes = request.block_hashes
+        stops = list(accumulate(chunks))
+        for step in range(len(chunks) - 1, 0, -1):
+            start = stops[step - 1]
+            col = start // self.block_size
+            if self.history.get(hashes[col - 1]) != chunks[:step]:
+                continue
+            sources: dict[int, list[KVCacheBlock]] = {}
+            for gid in low:
+                pages = []
+                for i in (col - 1,) if gid in self.linear else range(col):
+                    hit = self.pool.get_cached_block(hashes[i], [gid])
+                    if (
+                        not hit
+                        or hit[0].block_hash_num_tokens != (i + 1) * self.block_size
+                    ):
+                        break
+                    pages.append(hit[0])
+                else:
+                    sources[gid] = pages
+                    continue
+                break
+            else:
+                return start, chunks[step:], sources
+        return 0, chunks, {}
+
     def prepare(self, request: Request, common: int, reserved: int = 0) -> bool:
         """True holds the waiting queue for a retry or an isolated repair."""
         assert self.active is None
@@ -635,19 +676,49 @@ class LayerwiseCacheRecovery:
             cols, missing, local, external, chunks, expected = candidate
             end = missing[-1] + 1
             length = cols * self.block_size
+            start = 0
+            sources: dict[int, list[KVCacheBlock]] = {}
+            if self.cost_repair:
+                if self.layers.cache.verify_sources and len(chunks) > 1:
+                    start, chunks, sources = self._restart(
+                        request, chunks, end, free - reserved - budget
+                    )
+                # Only charge compute that differs before the common end.
+                # This is a work bound, not a time or bandwidth estimate.
+                cost = (length - start) * end
+                alternative = (length - common) * len(self.groups)
+                if cost >= alternative:
+                    self.stats["cost_skips"] += 1
+                    self.stats["cost_avoided_layer_tokens"] += cost - alternative
+                    self.emit(
+                        "repair_skip",
+                        request=request.request_id,
+                        boundary=length,
+                        native_common=common,
+                        start=start,
+                        cost=cost,
+                        alternative=alternative,
+                    )
+                    self.attempted.add(request.request_id)
+                    return False
+            start_col = start // self.block_size
             steps = len(chunks)
             low = 0
             for gid, depth in enumerate(self.depths):
                 if depth < end:
                     local[gid].clear()
+                    if start:
+                        first = start_col - 1 if gid in self.linear else 0
+                        local[gid].update(enumerate(sources[gid], start=first))
                     external.pop(gid, None)
-                    low += min(2, steps) if gid in self.linear else cols
+                    low += min(2, steps) if gid in self.linear else cols - start_col
             hits = tuple(list(pages.values()) for pages in local)
             retained = [b for group in hits for b in group]
             restore = LayerRestore(length, external) if external else None
             required = low + sum(map(len, external.values()))
             count = required + sum(p.ref_cnt == 0 for p in retained)
-            assert count <= budget
+            assert count <= budget + (len(self.linear) if start else 0)
+            assert count + reserved <= free
             if trace is not None:
                 trace.emit(
                     "candidate",
@@ -686,18 +757,21 @@ class LayerwiseCacheRecovery:
                 rows = tuple([self.pool.null_block] * cols for _ in self.groups)
                 pages = iter(allocated)
                 for gid, depth in enumerate(self.depths):
+                    for col, page in local[gid].items():
+                        rows[gid][col] = page
                     if depth >= end:
-                        for col, page in local[gid].items():
-                            rows[gid][col] = page
-                    elif gid in self.linear:
+                        continue
+                    if gid in self.linear:
                         # The previous chunk is fenced before reuse. Only the
                         # immediately preceding endpoint can be a source.
                         pair = [next(pages) for _ in range(min(2, steps))]
                         for i, endpoint in enumerate(accumulate(chunks)):
-                            col = endpoint // self.block_size - 1
+                            col = start_col + endpoint // self.block_size - 1
                             rows[gid][col] = pair[i % 2]
                     else:
-                        rows[gid][:] = [next(pages) for _ in range(cols)]
+                        rows[gid][start_col:] = [
+                            next(pages) for _ in range(cols - start_col)
+                        ]
                 for gid, group in external.items():
                     for col in group:
                         rows[gid][col] = next(pages)
@@ -714,6 +788,8 @@ class LayerwiseCacheRecovery:
                     restore is not None,
                     chunks,
                     expected,
+                    start=start,
+                    computed=start,
                 )
             except BaseException:
                 self.pool.free_blocks(allocated)
@@ -726,6 +802,9 @@ class LayerwiseCacheRecovery:
                     request, self.manager.create_kv_cache_blocks(rows), restore
                 )
             self.stats["repairs_started"] += 1
+            if start:
+                self.stats["restarts"] += 1
+                self.stats["restart_saved_layer_tokens"] += start * end
             self.stats["external_pages"] += required - low
             self.emit(
                 "repair_plan",
@@ -740,6 +819,7 @@ class LayerwiseCacheRecovery:
                 chunks=steps,
                 chunk_tokens=list(chunks),
                 checked_pages=len(expected),
+                restart=start,
             )
             return True
         finally:
@@ -771,7 +851,8 @@ class LayerwiseCacheRecovery:
             if depth >= lease.end_layer:
                 continue
             cols = len(lease.hashes)
-            for col in (cols - 1,) if gid in self.linear else range(cols):
+            first = lease.start // self.block_size
+            for col in (cols - 1,) if gid in self.linear else range(first, cols):
                 if (gid, col) in lease.expected:
                     continue
                 pos = len(checks)
@@ -824,7 +905,7 @@ class LayerwiseCacheRecovery:
             else [self.pool.null_block.block_id] * len(group)
             for gid, group in enumerate(lease.destinations)
         )
-        if lease.computed == 0:
+        if lease.chunk_index == 0:
             output.scheduled_new_reqs = [
                 NewRequestData.from_request(
                     lease.request,
@@ -832,6 +913,8 @@ class LayerwiseCacheRecovery:
                     prefill_token_ids=list(lease.request.all_token_ids),
                 )
             ]
+            # Only the worker's private request starts at the saved cut.
+            output.scheduled_new_reqs[0].num_computed_tokens = lease.start
             if self.manager.kv_cache_config.needs_kv_cache_zeroing:
                 output.new_block_ids_to_zero = [
                     b.block_id for b in lease.allocated[: lease.low_count]

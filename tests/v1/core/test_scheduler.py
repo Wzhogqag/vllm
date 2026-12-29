@@ -7453,6 +7453,75 @@ def test_tier_versioned_repair(tier_scheduler, mismatch):
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
 
+@pytest.mark.parametrize(
+    "mode", ["restart", "conflict", "wrong_cut", "no_state", "cancel"]
+)
+def test_tier_lower_restart(tier_scheduler, mode):
+    """Read only a proven intermediate boundary, never write to its pages."""
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, sources = tier_scheduler
+    cache, pool = layers.cache, layers.pool
+    r = LayerwiseCacheRecovery(
+        scheduler.kv_cache_manager,
+        scheduler.layer_lookup,
+        layers,
+        4,
+        verify_sources=True,
+        cost_repair=True,
+    )
+    scheduler.layerwise_recovery = r
+    for key, end in sources.items():
+        if key[-1] == 0:
+            cache.discard_cpu(key)
+            cache.record_loss(key, digest=b"h" * 32)
+        else:
+            (page,) = pool.get_new_blocks(1)
+            pool._insert_block_hash(key, page, end)
+            pool.free_blocks([page])
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        r.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    (state,) = pool.get_cached_block(req.block_hashes[2], [0])
+    if mode == "wrong_cut":
+        r.history[req.block_hashes[2]] = (8, 4)
+    if mode == "no_state":
+        pool.evict_blocks({state.block_id})
+    if mode in ("wrong_cut", "no_state"):
+        # Avoid the older cuts too. One layer x 16 equals four layers x 4.
+        for h in req.block_hashes[:2]:
+            del r.history[h]
+        assert not r.prepare(req, 12)
+        assert r.stats["cost_skips"] == 1 and not r.active
+    else:
+        assert r.prepare(req, 12)
+        lease = r.active
+        assert lease and lease.start == 12 and lease.chunks == (4,)
+        assert lease.destinations[0][2] is state and state.ref_cnt == 1
+        out = r.schedule()
+        assert out.scheduled_new_reqs[0].num_computed_tokens == 12
+        assert not req.num_computed_tokens and out.layerwise_recovery_last_chunk
+        assert lease.destinations[0][3] is not state
+        if mode == "cancel":
+            r.forget(req.request_id)
+        ack = ModelRunnerOutput(req_ids=[], req_id_to_index={})
+        ack.layerwise_recovery_completed = req.request_id
+        ack.layerwise_recovery_digests = [
+            b"x" * 32 if mode == "conflict" else b"h" * 32
+        ]
+        r.complete(out, ack)
+        assert not r.active and not state.ref_cnt
+        assert pool.get_cached_block(req.block_hashes[2], [0]) == [state]
+        assert bool(pool.get_cached_block(req.block_hashes[3], [0])) == (
+            mode == "restart"
+        )
+        assert r.stats["repair_attempted_layer_tokens"] == 4
+        assert r.stats["restart_saved_layer_tokens"] == 12
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not r.attempted and pool.get_num_free_blocks() == 128
+
+
 def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
 

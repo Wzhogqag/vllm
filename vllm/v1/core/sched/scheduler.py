@@ -392,6 +392,7 @@ class Scheduler(SchedulerInterface):
                 "hybrid_resume_prefill",
                 "hybrid_verify_sources",
                 "hybrid_joint_staging",
+                "hybrid_cost_repair",
             )
         }
         if any(not isinstance(flag, bool) for flag in controls.values()):
@@ -414,6 +415,7 @@ class Scheduler(SchedulerInterface):
                 resume_prefill=controls["hybrid_resume_prefill"],
                 verify_sources=controls["hybrid_verify_sources"],
                 joint_staging=controls["hybrid_joint_staging"],
+                cost_repair=controls["hybrid_cost_repair"],
                 cold_prefill=cold_prefill,
             )
         elif any(controls.values()) or cold_prefill != "full":
