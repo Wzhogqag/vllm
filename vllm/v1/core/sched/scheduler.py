@@ -387,7 +387,11 @@ class Scheduler(SchedulerInterface):
 
         controls = {
             key: opts.get(key, False) if isinstance(opts, dict) else False
-            for key in ("hybrid_peak_admission", "hybrid_resume_prefill")
+            for key in (
+                "hybrid_peak_admission",
+                "hybrid_resume_prefill",
+                "hybrid_verify_sources",
+            )
         }
         if any(not isinstance(flag, bool) for flag in controls.values()):
             raise ValueError("Hybrid prefill controls must be booleans")
@@ -407,6 +411,7 @@ class Scheduler(SchedulerInterface):
                 self.max_num_scheduled_tokens,
                 peak_admission=controls["hybrid_peak_admission"],
                 resume_prefill=controls["hybrid_resume_prefill"],
+                verify_sources=controls["hybrid_verify_sources"],
                 cold_prefill=cold_prefill,
             )
         elif any(controls.values()) or cold_prefill != "full":

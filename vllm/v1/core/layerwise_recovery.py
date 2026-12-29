@@ -5,7 +5,7 @@
 import re
 import time
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
@@ -146,6 +146,9 @@ class RepairLease:
     computed: int = 0
     in_flight: bool = False
     cancelled: bool = False
+    # Check indices after the missing pages, paired with an original GPU
+    # check index or the digest of the actual CPU / file source.
+    overlaps: dict[int, int | bytes | None] = field(default_factory=dict)
 
 
 class LayerwiseCacheRecovery:
@@ -166,6 +169,7 @@ class LayerwiseCacheRecovery:
         peak_admission: bool = False,
         resume_prefill: bool = False,
         cold_prefill: str = "full",
+        verify_sources: bool = False,
     ):
         self.manager = manager
         self.pool = manager.block_pool
@@ -189,6 +193,7 @@ class LayerwiseCacheRecovery:
                 assert isinstance(spec, FullAttentionSpec)
                 widths.append(spec.unpadded_page_size_bytes)
         self.layers.cache.page_bytes = tuple(widths)
+        self.layers.cache.verify_sources = verify_sources
         # A prefix hash identifies tokens, not the numerical history of a
         # particular cache row. Replay is a hint. Only matching bytes authorize
         # publication, even if a more recent producer used different batches.
@@ -749,6 +754,40 @@ class LayerwiseCacheRecovery:
             self._release(published=False)
         return True
 
+    def _check_overlap(self, lease: RepairLease, checks: list[tuple[int, int]]) -> None:
+        """Verify replay agrees with the surviving part of the same low rows.
+
+        Resolve after the allocation and DMA, not at candidate selection.
+        No other allocation can run between this final chunk and publication.
+        """
+        cache = self.layers.cache
+        for gid, depth in enumerate(self.depths):
+            if depth >= lease.end_layer:
+                continue
+            cols = len(lease.hashes)
+            for col in (cols - 1,) if gid in self.linear else range(cols):
+                if (gid, col) in lease.expected:
+                    continue
+                pos = len(checks)
+                checks.append((gid, lease.destinations[gid][col].block_id))
+                found = self.lookup.get_cached_block(lease.hashes[col], [gid])
+                if not found:
+                    lease.overlaps[pos] = None
+                    continue
+                source = found[0]
+                if source.pool is self.pool:
+                    lease.overlaps[pos] = len(checks)
+                    checks.append((gid, source.block_id))
+                else:
+                    assert source.block_hash is not None
+                    key = OffloadKey(source.block_hash)
+                    chunk = cache.policy.get(key)
+                    lease.overlaps[pos] = (
+                        cache.page_digest(key, int(chunk.chunk_id))
+                        if chunk is not None and chunk.is_ready
+                        else cache.files.get(key)
+                    )
+
     def schedule(self) -> SchedulerOutput:
         lease = self.active
         assert lease is not None and (not lease.cancelled or lease.receiving)
@@ -771,6 +810,8 @@ class LayerwiseCacheRecovery:
                 (gid, lease.destinations[gid][col].block_id)
                 for gid, col in lease.expected
             ]
+            if self.layers.cache.verify_sources:
+                self._check_overlap(lease, output.layerwise_recovery_checks)
         ids = tuple(
             [b.block_id for b in group]
             if self.depths[gid] < lease.end_layer
@@ -840,7 +881,11 @@ class LayerwiseCacheRecovery:
         self.stats["repair_subbatches"] += 1
         if lease.computed < lease.num_tokens:
             return
-        if result.layerwise_recovery_digests != list(lease.expected.values()):
+        digests = result.layerwise_recovery_digests or []
+        holes = len(lease.expected)
+        if len(digests) != len(output.layerwise_recovery_checks or ()) or digests[
+            :holes
+        ] != list(lease.expected.values()):
             self.stats["digest_fallbacks"] += 1
             self.emit(
                 "repair_reject",
@@ -850,6 +895,19 @@ class LayerwiseCacheRecovery:
             )
             self._release(published=False)
             return
+        self.stats["overlap_checked"] += len(lease.overlaps)
+        for index, ref in lease.overlaps.items():
+            original = digests[ref] if isinstance(ref, int) else ref
+            if original is None or original != digests[index]:
+                self.stats["overlap_fallbacks"] += 1
+                self.emit(
+                    "repair_reject",
+                    request=lease.request.request_id,
+                    reason="overlap",
+                    checked_pages=holes + len(lease.overlaps),
+                )
+                self._release(published=False)
+                return
         self.stats["verified_pages"] += len(lease.expected)
         started = time.perf_counter_ns()
         try:

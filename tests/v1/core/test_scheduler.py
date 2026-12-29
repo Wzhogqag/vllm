@@ -7367,6 +7367,81 @@ def test_tier_retry_same_resident_page(tier_scheduler, tracing, spare, tmp_path)
         )
 
 
+@pytest.mark.parametrize("mismatch", ["none", "gpu", "cpu", "file"])
+def test_tier_versioned_repair(tier_scheduler, mismatch):
+    """A valid replacement cannot legitimize conflicting surviving rows."""
+    import hashlib
+    from pathlib import Path
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    scheduler, req, layers, sources = tier_scheduler
+    cache, pool = layers.cache, layers.pool
+    recovery = LayerwiseCacheRecovery(
+        scheduler.kv_cache_manager,
+        scheduler.layer_lookup,
+        layers,
+        4,
+        verify_sources=True,
+    )
+    scheduler.layerwise_recovery = recovery
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    for key in cache.files:
+        data = Path(cache.fs.file_mapper.get_file_name(key)).read_bytes()
+        cache.files[key] = hashlib.sha256(data[: cache.page_bytes[3]]).digest()
+    if mismatch == "file":
+        bad = next(iter(cache.files))
+        cache.files[bad] = b"v" * 32
+    original = next(k for k in sources if k[-1] == 0)
+    cpu_digest = cache.page_digest(original, int(cache.policy.get(original).chunk_id))
+    (block,) = pool.get_cached_block(req.block_hashes[3], [2])
+    lost = block.block_hash
+    pool.evict_blocks({block.block_id})
+    cache.record_loss(lost, digest=b"h" * 32)
+    assert not scheduler.schedule().kv_connector_metadata.load_jobs
+    cache.fs.drain_jobs()
+    cache.owner._process_finished_jobs()
+    if mismatch == "file":
+        assert cache.counts["promotion_mismatch"] == 1
+        assert cache.lookup_end(bad) is None and bad not in cache.lost
+        assert not recovery.active
+        scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+        return
+    jobs = scheduler.schedule().kv_connector_metadata.load_jobs
+    assert jobs and recovery.active
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(
+            finished_recving={req.request_id},
+            kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                completed_jobs=dict.fromkeys(jobs, 1)
+            ),
+        )
+    )
+    for i in range(4):
+        out = scheduler.schedule()
+        ack = ModelRunnerOutput(req_ids=[], req_id_to_index={})
+        ack.layerwise_recovery_completed = req.request_id
+        if i == 3:
+            assert [g for g, _ in out.layerwise_recovery_checks] == [2, 0, 1, 1]
+            ack.layerwise_recovery_digests = [
+                b"h" * 32,
+                b"x" * 32 if mismatch == "cpu" else cpu_digest,
+                b"g" * 32,
+                b"x" * 32 if mismatch == "gpu" else b"g" * 32,
+            ]
+        scheduler.update_from_output(out, ack)
+    assert recovery.stats["overlap_checked"] == 2
+    assert bool(recovery.stats["overlap_fallbacks"]) == (mismatch != "none")
+    assert (lost in cache.lost) == (mismatch != "none")
+    assert bool(pool.get_cached_block(req.block_hashes[3], [2])) == (mismatch == "none")
+    assert not recovery.active and pool.get_num_free_blocks() == 128
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+
+
 def test_tier_repair_rejects_missing_last_layer(tier_scheduler):
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
 

@@ -1020,6 +1020,7 @@ class LayerTierCache:
         # Only the singleton recovery mode orders last copies by model depth.
         self.depths: tuple[int, ...] | None = None
         self.page_bytes: tuple[int, ...] | None = None
+        self.verify_sources = False
         self.lost: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
         self.allocation_trace: AllocationTrace | None = None
         self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
@@ -1111,6 +1112,17 @@ class LayerTierCache:
             self.reading.difference_update(job.keys)
             loaded = job.keys if result.success else result.successful_keys or ()
             for key in loaded:
+                if self.verify_sources:
+                    # complete_write has made this row idle, but no consumer
+                    # has been allowed to look it up yet.
+                    expected = self.files[key]
+                    slot = int(self.policy.get(key).chunk_id)
+                    if expected is None or self.page_digest(key, slot) != expected:
+                        self.lost.pop(key, None)
+                        self.discard_cpu(key, reason="version_mismatch")
+                        self.discard_file(key)
+                        self.counts["promotion_mismatch"] += 1
+                        continue
                 self.files.move_to_end(key)
             self.counts["ssd_read"] += len(loaded)
             if not result.success:
