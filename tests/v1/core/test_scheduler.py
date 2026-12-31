@@ -7099,13 +7099,18 @@ def test_tier_reclaim_spare_gpu_copy_before_last_file(tier_scheduler):
     "outcome",
     ["publish", "cancel_dma", "cancel", "fault", "stale", "no_digest", "changed"],
 )
-def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_tier_repair_fence_and_rolling_endpoints(
+    tier_scheduler, outcome, metadata_only
+):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
     from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
 
     scheduler, req, layers, sources = tier_scheduler
     manager, pool = scheduler.kv_cache_manager, layers.pool
-    recovery = LayerwiseCacheRecovery(manager, scheduler.layer_lookup, layers, 4)
+    recovery = LayerwiseCacheRecovery(
+        manager, scheduler.layer_lookup, layers, 4, metadata_only=metadata_only
+    )
     scheduler.layerwise_recovery = recovery
     cache = layers.cache
     lost = next(k for k in sources if k[-1] == 0)
@@ -7116,9 +7121,13 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
         req.num_computed_tokens = end
         recovery.record_chunk(req, 4)
     req.num_computed_tokens = 0
-    cache.record_loss(lost)
     assert not recovery.prepare(req, 4)
-    cache.lost[lost] = b"k" * 32
+    cache.record_loss(lost)
+    if metadata_only:
+        assert type(cache.lost[lost]) is int
+    else:
+        assert not recovery.prepare(req, 4)
+        cache.lost[lost] = b"k" * 32
     cache.reading.add(lost)
     assert not recovery.prepare(req, 4)
     cache.reading.clear()
@@ -7163,11 +7172,16 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
             assert lease.in_flight and lease.computed == 4 * i
             ack.layerwise_recovery_completed = req.request_id
             if i == 3:
-                assert out.layerwise_recovery_checks == [(0, d.block_id)]
-                if outcome != "no_digest":
+                if metadata_only:
+                    assert not out.layerwise_recovery_checks
+                else:
+                    assert out.layerwise_recovery_checks == [(0, d.block_id)]
+                # Reject missing digests in strict mode or unexpected
+                # payloads in the metadata-only protocol.
+                if metadata_only == (outcome == "no_digest"):
                     ack.layerwise_recovery_digests = [b"k" * 32]
                 if outcome == "changed":
-                    cache.lost[lost] = b"v" * 32
+                    cache.record_loss(lost, digest=b"v" * 32)
             if outcome == "cancel" and i == 1:
                 scheduler.finish_requests(
                     req.request_id, RequestStatus.FINISHED_ABORTED
@@ -7184,6 +7198,8 @@ def test_tier_repair_fence_and_rolling_endpoints(tier_scheduler, outcome):
     if outcome == "publish":
         assert recovery.stats["repair_layer_tokens"] == 16
         assert recovery.stats["repairs_published"] == 1
+        assert recovery.stats["verified_pages"] == int(not metadata_only)
+        assert recovery.stats["metadata_holes"] == int(metadata_only)
         assert lost not in cache.lost
         assert pool.get_cached_block(req.block_hashes[3], [0]) == [d]
         assert a.block_hash is None
@@ -8103,6 +8119,23 @@ def test_tier_invalid_time_estimate(tier_scheduler, bad):
         _timed_recovery(
             scheduler, layers, time_repair=True, costs_us=_unit_costs(token_layer=bad)
         )
+
+
+def test_tier_metadata_mode_requires_consistent_config(tier_scheduler):
+    from vllm.v1.core.layerwise_policy import LayerwiseCosts
+
+    scheduler, _, layers, _ = tier_scheduler
+    with pytest.raises(ValueError, match="verification"):
+        _timed_recovery(scheduler, layers, metadata_only=True)
+    with pytest.raises(ValueError, match="gpu_check"):
+        LayerwiseCosts.parse(_unit_costs(), metadata_only=True)
+    with pytest.raises(ValueError, match="gpu_check"):
+        LayerwiseCosts.parse(_unit_costs(gpu_check=0))
+    assert (
+        LayerwiseCosts.parse(_unit_costs(gpu_check=0), metadata_only=True).gpu_check
+        == 0
+    )
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
 
 def test_tier_time_admission_avoids_expensive_disk_read(tier_scheduler):

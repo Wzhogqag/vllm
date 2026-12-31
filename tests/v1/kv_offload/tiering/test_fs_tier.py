@@ -1030,8 +1030,14 @@ def test_layer_files_publish_after_receipt_and_protect_readers(layer_files):
     assert cpu._get_num_free_chunks() == 3 and not manager.has_pending_work()
 
 
-def test_layer_files_partial_promotion_and_reset(layer_files):
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_layer_files_partial_promotion_and_reset(
+    layer_files, metadata_only, monkeypatch
+):
     cache, keys = layer_files
+    if metadata_only:
+        cache.metadata_only = True
+        monkeypatch.setattr(cache, "page_digest", MagicMock(side_effect=AssertionError))
     manager = cache.owner
     a, b, c = keys
     cache.write(keys, _CTX)
@@ -1180,7 +1186,9 @@ def test_last_copy_stable_layer_order(layer_files, depths, protect, retire, expe
     assert not cache.lost and cache.available == 3
 
 
-@pytest.mark.parametrize("remove", ["cpu", "both", "invalid", "bad_digest"])
+@pytest.mark.parametrize(
+    "remove", ["cpu", "both", "invalid", "bad_digest", "metadata", "bad_endpoint"]
+)
 def test_batch_selection_includes_idle_cpu_last_copies(
     layer_files, remove, monkeypatch
 ):
@@ -1188,8 +1196,11 @@ def test_batch_selection_includes_idle_cpu_last_copies(
     manager = cache.owner
     cache.depths = (0,)
     cache.page_bytes = (8,)
-    cache.verify_sources = True
+    cache.metadata_only = remove in ("metadata", "bad_endpoint")
+    cache.verify_sources = not cache.metadata_only
     cache.rank_primary = True
+    if cache.metadata_only:
+        monkeypatch.setattr(cache, "page_digest", MagicMock(side_effect=AssertionError))
     cache.write(disk, _CTX)
     cache.fs.drain_jobs()
     manager._process_finished_jobs()
@@ -1199,8 +1210,12 @@ def test_batch_selection_includes_idle_cpu_last_copies(
     manager.prepare_store(cpu, _CTX)
     manager.complete_store(cpu, _CTX)
     cache.ends.update(dict.fromkeys(cpu, 16))
-    digest = cache.page_digest(cpu[1], int(cache.policy.get(cpu[1]).chunk_id))
-    limit = 2 if remove in ("both", "bad_digest") else 1
+    digest = (
+        None
+        if cache.metadata_only
+        else cache.page_digest(cpu[1], int(cache.policy.get(cpu[1]).chunk_id))
+    )
+    limit = 2 if remove in ("both", "bad_digest", "bad_endpoint") else 1
 
     def choose(eligible, count):
         assert count == limit
@@ -1222,16 +1237,23 @@ def test_batch_selection_includes_idle_cpu_last_copies(
         )
 
     assert not reserve(0) and not cache.lost
-    if remove in ("invalid", "bad_digest"):
+    if remove in ("invalid", "bad_digest", "bad_endpoint"):
         if remove == "bad_digest":
             monkeypatch.setattr(cache, "page_digest", lambda *_: None)
+        if remove == "bad_endpoint":
+            cache.ends.pop(cpu[1])
         with pytest.raises(ValueError):
             reserve(limit)
         assert all(cache.in_cpu(k) for k in cpu)
         assert set(cache.files) == set(disk) and not cache.lost
         return
     assert reserve(limit) == 1
-    assert not cache.in_cpu(cpu[1]) and cache.lost[cpu[1]] == digest
+    assert not cache.in_cpu(cpu[1])
+    if cache.metadata_only:
+        assert type(cache.lost[cpu[1]]) is int
+        assert cache.files[disk[1]] is None
+    else:
+        assert cache.lost[cpu[1]] == digest
     assert cache.in_cpu(cpu[0]) and cache.in_cpu(cpu[2])
     assert cache.counts["cpu_last_copy"] == 1
     assert cache.counts["ssd_last_copy"] == limit - 1

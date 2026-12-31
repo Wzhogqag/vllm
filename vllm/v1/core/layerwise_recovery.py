@@ -140,7 +140,7 @@ class RepairCandidate(NamedTuple):
     local: list[dict[int, KVCacheBlock]]
     external: dict[int, dict[int, KVCacheBlock]]
     chunks: tuple[int, ...]
-    expected: dict[tuple[int, int], bytes]
+    expected: dict[tuple[int, int], bytes | int]
 
 
 class RepairStart(NamedTuple):
@@ -172,7 +172,7 @@ class RepairLease:
     hashes: tuple[BlockHash, ...]
     receiving: bool
     chunks: tuple[int, ...]
-    expected: dict[tuple[int, int], bytes]
+    expected: dict[tuple[int, int], bytes | int]
     start: int = 0
     chunk_index: int = 0
     computed: int = 0
@@ -208,6 +208,7 @@ class LayerwiseCacheRecovery:
         time_admission: bool = False,
         batch_eviction: bool = False,
         time_repair: bool = False,
+        metadata_only: bool = False,
         costs_us: dict[str, float] | None = None,
     ):
         self.manager = manager
@@ -234,13 +235,16 @@ class LayerwiseCacheRecovery:
         self.layers.cache.page_bytes = tuple(widths)
         self.time_admission = time_admission
         self.time_repair = time_repair
+        if metadata_only and verify_sources:
+            raise ValueError("Choose metadata-only or full source verification")
+        self.metadata_only = self.layers.cache.metadata_only = metadata_only
         self.costs = (
-            LayerwiseCosts.parse(costs_us)
+            LayerwiseCosts.parse(costs_us, metadata_only=metadata_only)
             if time_repair or time_admission or batch_eviction
             else None
         )
         self.pending_io: tuple[str, int, int] | None = None
-        self.layers.cache.verify_sources = (
+        self.layers.cache.verify_sources = not metadata_only and (
             verify_sources or time_repair or time_admission or batch_eviction
         )
         self.layers.joint_staging = joint_staging
@@ -720,9 +724,9 @@ class LayerwiseCacheRecovery:
                 damage.setdefault(h, 0)
                 deps = (h,)
                 depth = total
-            elif (key in cache.files and not cache.files[key]) or any(
-                h not in self.history for h in deps
-            ):
+            elif (
+                not self.metadata_only and key in cache.files and not cache.files[key]
+            ) or any(h not in self.history for h in deps):
                 depth = total
             groups.setdefault((depth, deps), []).append(key)
         selected = select_last_copies(groups, plans, damage, total, limit)
@@ -821,7 +825,7 @@ class LayerwiseCacheRecovery:
             ):
                 continue
             missing: set[int] = set()
-            expected: dict[tuple[int, int], bytes] = {}
+            expected: dict[tuple[int, int], bytes | int] = {}
             local: list[dict[int, KVCacheBlock]] = [{} for _ in self.groups]
             external: dict[int, dict[int, KVCacheBlock]] = {}
             for gid, depth in enumerate(self.depths):
@@ -830,9 +834,14 @@ class LayerwiseCacheRecovery:
                     found = self.lookup.get_cached_block(hashes[col], [gid])
                     if not found:
                         k = OffloadKey(make_block_hash_with_group_id(hashes[col], gid))
-                        digest = cache.lost.get(k)
+                        evidence = cache.lost.get(k)
                         if (
-                            digest is None
+                            evidence is None
+                            or (self.metadata_only and type(evidence) is not int)
+                            or (
+                                not self.metadata_only
+                                and not isinstance(evidence, bytes)
+                            )
                             or k in cache.reading
                             or k in cache.writing
                             or cache.policy.get(k) is not None
@@ -840,7 +849,7 @@ class LayerwiseCacheRecovery:
                         ):
                             break
                         missing.add(depth)
-                        expected[gid, col] = digest
+                        expected[gid, col] = evidence
                     else:
                         page = found[0]
                         if page.block_hash_num_tokens != (col + 1) * self.block_size:
@@ -927,7 +936,7 @@ class LayerwiseCacheRecovery:
                 checks = 0
                 first = restart.start // self.block_size
                 for gid, depth in enumerate(self.depths):
-                    if depth < end:
+                    if depth < end and not self.metadata_only:
                         # Each recomputed page plus any GPU original. Disk
                         # originals already have a digest from the spill.
                         checks += 1 if gid in self.linear else candidate.cols - first
@@ -1019,7 +1028,9 @@ class LayerwiseCacheRecovery:
             if plan:
                 start, chunks, sources = plan[1]
             elif self.cost_repair:
-                if self.layers.cache.verify_sources and len(chunks) > 1:
+                if (self.layers.cache.verify_sources or self.metadata_only) and len(
+                    chunks
+                ) > 1:
                     start, chunks, sources = next(
                         self._restarts(request, chunks, end, free - reserved - budget)
                     )
@@ -1162,7 +1173,8 @@ class LayerwiseCacheRecovery:
                 private=low,
                 chunks=steps,
                 chunk_tokens=list(chunks),
-                checked_pages=len(expected),
+                checked_pages=0 if self.metadata_only else len(expected),
+                tracked_holes=len(expected),
                 restart=start,
             )
             return True
@@ -1236,7 +1248,7 @@ class LayerwiseCacheRecovery:
         output.layerwise_recovery_last_chunk = (
             lease.computed + count == lease.num_tokens
         )
-        if output.layerwise_recovery_last_chunk:
+        if output.layerwise_recovery_last_chunk and not self.metadata_only:
             output.layerwise_recovery_checks = [
                 (gid, lease.destinations[gid][col].block_id)
                 for gid, col in lease.expected
@@ -1316,9 +1328,14 @@ class LayerwiseCacheRecovery:
             return
         digests = result.layerwise_recovery_digests or []
         holes = len(lease.expected)
-        if len(digests) != len(output.layerwise_recovery_checks or ()) or digests[
-            :holes
-        ] != list(lease.expected.values()):
+        checks = output.layerwise_recovery_checks or ()
+        if self.metadata_only:
+            valid = not checks and not digests
+        else:
+            valid = len(digests) == len(checks) and digests[:holes] == list(
+                lease.expected.values()
+            )
+        if not valid:
             self.stats["digest_fallbacks"] += 1
             self.emit(
                 "repair_reject",
@@ -1341,7 +1358,10 @@ class LayerwiseCacheRecovery:
                 )
                 self._release(published=False)
                 return
-        self.stats["verified_pages"] += len(lease.expected)
+        if self.metadata_only:
+            self.stats["metadata_holes"] += len(lease.expected)
+        else:
+            self.stats["verified_pages"] += len(lease.expected)
         started = time.perf_counter_ns()
         try:
             self._publish(lease)
@@ -1377,8 +1397,8 @@ class LayerwiseCacheRecovery:
                     raise RuntimeError("Recovery page no longer pinned")
                 if self.depths[gid] < lease.end_layer:
                     old = self.lookup.get_cached_block(lease.hashes[col], [gid])
-                    digest = lease.expected.get((gid, col))
-                    if digest is None:
+                    evidence = lease.expected.get((gid, col))
+                    if evidence is None:
                         # The original may live only on CPU or SSD. Never
                         # shadow it with a private intermediate calculation.
                         if (
@@ -1388,7 +1408,7 @@ class LayerwiseCacheRecovery:
                         ):
                             raise RuntimeError("Original recovery source disappeared")
                         continue
-                    if old or self.layers.cache.lost.get(OffloadKey(key)) != digest:
+                    if old or self.layers.cache.lost.get(OffloadKey(key)) != evidence:
                         raise RuntimeError("Recovery target changed before publication")
                 if block.block_hash is not None:
                     if (

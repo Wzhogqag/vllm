@@ -25,11 +25,17 @@ class LayerwiseCosts:
     wait: float
 
     @classmethod
-    def parse(cls, costs: dict[str, float] | None) -> "LayerwiseCosts":
+    def parse(
+        cls, costs: dict[str, float] | None, *, metadata_only: bool = False
+    ) -> "LayerwiseCosts":
         names = {f.name for f in fields(cls)}
         if not isinstance(costs, dict) or costs.keys() != names:
             raise ValueError(f"hybrid_costs_us requires {sorted(names)}")
         for key, value in costs.items():
+            if metadata_only and key == "gpu_check":
+                if type(value) not in (int, float) or value != 0:
+                    raise ValueError("Metadata-only recovery requires zero gpu_check")
+                continue
             if (
                 type(value) not in (int, float)
                 or not math.isfinite(value)

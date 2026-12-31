@@ -1021,11 +1021,15 @@ class LayerTierCache:
         self.depths: tuple[int, ...] | None = None
         self.page_bytes: tuple[int, ...] | None = None
         self.verify_sources = False
+        # Optional local performance mode. A unique loss generation permits
+        # checking that the same hole still exists without hashing the payload.
+        self.metadata_only = False
+        self._loss_generation = 0
         self.rank_primary = False
         self.rank_eviction: (
             Callable[[list[OffloadKey], int], list[OffloadKey]] | None
         ) = None
-        self.lost: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
+        self.lost: OrderedDict[OffloadKey, bytes | int | None] = OrderedDict()
         self.io_version = 0
         self.allocation_trace: AllocationTrace | None = None
         self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
@@ -1147,7 +1151,9 @@ class LayerTierCache:
             # Record the effective TP1 singleton bytes, excluding alignment
             # padding, before a subsequent allocation can recycle the slots.
             for key, slot in zip(job.keys, job.chunk_ids, strict=True):
-                self.files[key] = self.page_digest(key, int(slot))
+                self.files[key] = (
+                    None if self.metadata_only else self.page_digest(key, int(slot))
+                )
                 self.failed_writes.pop(key, None)
             self.counts["ssd_write"] += len(job.keys)
         else:
@@ -1181,7 +1187,13 @@ class LayerTierCache:
         tier = "gpu" if gpu else "cpu" if cpu else "ssd"
         self.counts[f"{tier}_last_copy"] += 1
         if self.depths is not None:
-            self.lost[key] = digest
+            if self.metadata_only:
+                # Keep the generation increasing across resets. A second
+                # loss of the same logical key must invalidate an old lease.
+                self._loss_generation += 1
+                self.lost[key] = self._loss_generation
+            else:
+                self.lost[key] = digest
             self.lost.move_to_end(key)
             # A stale or forgotten hint can only cause a normal cache miss.
             if len(self.lost) > 4 * (self.capacity + self.cpu._num_chunks):
@@ -1248,7 +1260,8 @@ class LayerTierCache:
             if self.rank_primary:
                 # Every remaining primary row is idle and lacks a duplicate.
                 # Do not write a low-value row just to erase a useful file.
-                assert self.rank_eviction is not None and self.verify_sources
+                assert self.rank_eviction is not None
+                assert self.verify_sources or self.metadata_only
                 eligible.extend(
                     k for k in idle if k not in protected and k not in retiring
                 )
@@ -1277,11 +1290,16 @@ class LayerTierCache:
             if selected and self.failed_writes:
                 raise OSError("Previous SSD write failed, CPU retained")
             # Validate every primary source before removing any originals.
-            primary: dict[OffloadKey, bytes] = {}
+            primary: dict[OffloadKey, bytes | None] = {}
             for key in selected:
                 if key not in self.files:
                     chunk = self.policy.chunks[key]
                     assert chunk.is_ready and chunk.ref_cnt == 0
+                    if self.metadata_only:
+                        if self.ends.get(key, 0) <= 0:
+                            raise ValueError("Missing primary endpoint")
+                        primary[key] = None
+                        continue
                     digest = self.page_digest(key, int(chunk.chunk_id))
                     if digest is None:
                         raise ValueError("Missing digest for primary eviction")

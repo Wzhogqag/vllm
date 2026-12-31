@@ -397,6 +397,7 @@ class Scheduler(SchedulerInterface):
                 "hybrid_time_admission",
                 "hybrid_batch_eviction",
                 "hybrid_time_repair",
+                "hybrid_metadata_only",
             )
         }
         if any(not isinstance(flag, bool) for flag in controls.values()):
@@ -424,6 +425,7 @@ class Scheduler(SchedulerInterface):
                 time_admission=controls["hybrid_time_admission"],
                 batch_eviction=controls["hybrid_batch_eviction"],
                 time_repair=controls["hybrid_time_repair"],
+                metadata_only=controls["hybrid_metadata_only"],
                 costs_us=opts.get("hybrid_costs_us"),
                 cold_prefill=cold_prefill,
             )
