@@ -394,6 +394,9 @@ class Scheduler(SchedulerInterface):
                 "hybrid_joint_staging",
                 "hybrid_cost_repair",
                 "hybrid_cost_eviction",
+                "hybrid_time_admission",
+                "hybrid_batch_eviction",
+                "hybrid_time_repair",
             )
         }
         if any(not isinstance(flag, bool) for flag in controls.values()):
@@ -418,6 +421,10 @@ class Scheduler(SchedulerInterface):
                 joint_staging=controls["hybrid_joint_staging"],
                 cost_repair=controls["hybrid_cost_repair"],
                 cost_eviction=controls["hybrid_cost_eviction"],
+                time_admission=controls["hybrid_time_admission"],
+                batch_eviction=controls["hybrid_batch_eviction"],
+                time_repair=controls["hybrid_time_repair"],
+                costs_us=opts.get("hybrid_costs_us"),
                 cold_prefill=cold_prefill,
             )
         elif any(controls.values()) or cold_prefill != "full":
@@ -1094,6 +1101,9 @@ class Scheduler(SchedulerInterface):
                             request_queue.pop_request()
                             step_skipped_waiting.prepend_request(request)
                             continue
+                        if recovery is not None and recovery.still_waiting(request):
+                            self.kv_cache_manager.waiting_for_layer_io = True
+                            break
                         if recovery is not None and recovery.paused is not None:
                             paused = recovery.resume(request)
                         if paused is not None:
@@ -1115,6 +1125,21 @@ class Scheduler(SchedulerInterface):
                             ) = self.kv_cache_manager.get_joint_blocks(
                                 request, self.layer_lookup
                             )
+                            estimate = None
+                            if (
+                                restore
+                                and recovery is not None
+                                and (recovery.time_admission or recovery.time_repair)
+                                and request.status == RequestStatus.WAITING
+                            ):
+                                estimate = recovery.price_restore(request, restore)
+                                if estimate.use_local is not None:
+                                    (
+                                        new_computed_blocks,
+                                        num_new_local_computed_tokens,
+                                        request.shared_prefix_boundary,
+                                    ) = estimate.use_local
+                                    restore = None
                             if (
                                 recovery is not None
                                 and request.status == RequestStatus.WAITING
@@ -1123,6 +1148,7 @@ class Scheduler(SchedulerInterface):
                                     restore.tokens
                                     if restore
                                     else num_new_local_computed_tokens,
+                                    ordinary=estimate,
                                     reserved=self._prefill_reservation(
                                         request,
                                         restore.tokens
@@ -1446,6 +1472,11 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     # Tiered budget checks precede prepare(). Retry the joint
                     # lookup next step. Keep the CPU-only connector's fallback.
+                    if (
+                        recovery is not None
+                        and self.kv_cache_manager.waiting_for_layer_io
+                    ):
+                        recovery.note_wait(request)
                     if (
                         restore
                         and self.kv_cache_manager.layer_allocation is None
@@ -3050,6 +3081,7 @@ class Scheduler(SchedulerInterface):
             self.layerwise_recovery.history.clear()
             self.layerwise_recovery.paths.clear()
             self.layerwise_recovery.path_columns = 0
+            self.layerwise_recovery.pending_io = None
             self.layerwise_recovery.completed.clear()
             self.layerwise_recovery.window = None
         if reset_running_requests and not reset_successful:

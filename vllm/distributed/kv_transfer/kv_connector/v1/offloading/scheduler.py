@@ -2198,6 +2198,33 @@ class LayerOffload:
             page = page.next_free_block
         return result
 
+    def _prefer_backed(
+        self,
+        victims: list[tuple[KVCacheBlock, OffloadKey]],
+        hits: tuple[Sequence[KVCacheBlock], ...],
+    ) -> bool:
+        """Avoid spilling a CPU row just to back up a GPU-only victim."""
+        cache = self.cache
+        if not victims or cache.writing or cache.reading:
+            return False
+        backups = sum(cache.lookup_end(key) is None for _, key in victims)
+        if backups <= cache.cpu._get_num_free_chunks():
+            return False
+        held = {p.block_id for group in hits for p in group}
+        replicas = []
+        for page in self.pool.free_block_queue.get_all_free_blocks():
+            if page.block_hash is None or page.block_id in held:
+                continue
+            end = cache.lookup_end(OffloadKey(page.block_hash))
+            if end is not None and end == page.block_hash_num_tokens:
+                replicas.append(page)
+                if len(replicas) == len(victims):
+                    break
+        if not replicas:
+            return False
+        self._after_blanks(replicas)
+        return True
+
     def _promote(self, keys: list[OffloadKey], ctx: ReqContext, slots: int) -> None:
         for key in keys[:slots]:
             assert key in self.cache.files
@@ -2231,6 +2258,10 @@ class LayerOffload:
                 return False
 
         victims = self._victims(count, hits)
+        if cache.rank_primary and self._prefer_backed(victims, hits):
+            # Re-run the allocator preview. It may also select GPU-only
+            # victims, whose backups and lower-tier protection still apply.
+            victims = self._victims(count, hits)
         trace = cache.allocation_trace
         if trace is not None:
             trace.emit(

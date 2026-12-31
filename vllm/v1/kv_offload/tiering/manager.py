@@ -1021,10 +1021,12 @@ class LayerTierCache:
         self.depths: tuple[int, ...] | None = None
         self.page_bytes: tuple[int, ...] | None = None
         self.verify_sources = False
+        self.rank_primary = False
         self.rank_eviction: (
             Callable[[list[OffloadKey], int], list[OffloadKey]] | None
         ) = None
         self.lost: OrderedDict[OffloadKey, bytes | None] = OrderedDict()
+        self.io_version = 0
         self.allocation_trace: AllocationTrace | None = None
         self.eviction_callback: Callable[[list[OffloadKey], int, int], None] | None = (
             None
@@ -1073,10 +1075,12 @@ class LayerTierCache:
             self.discard_file(key)
         self.ends.clear()
         self.lost.clear()
+        self.io_version += 1
         self.failed_writes.clear()
         self.counts.clear()
 
     def complete_backup(self, keys: Collection[OffloadKey], success: bool) -> None:
+        self.io_version += 1
         self.counts["d2h" if success else "d2h_failed"] += len(keys)
         if not success:
             for key in keys:
@@ -1101,6 +1105,7 @@ class LayerTierCache:
                 trace.emit("ssd_write", key=k.hex(), job=job.job_id)
 
     def complete_io(self, job: TransferJob, result: JobResult) -> None:
+        self.io_version += 1
         if (trace := self.allocation_trace) is not None:
             for k in job.keys:
                 trace.emit(
@@ -1164,11 +1169,17 @@ class LayerTierCache:
         return hashlib.sha256(rows.cast("B")[offset : offset + size]).digest()
 
     def record_loss(
-        self, key: OffloadKey, *, gpu: bool = False, digest: bytes | None = None
+        self,
+        key: OffloadKey,
+        *,
+        gpu: bool = False,
+        cpu: bool = False,
+        digest: bytes | None = None,
     ) -> None:
         """Only an actual capacity loss can justify partial recomputation."""
         self.counts["last_copy"] += 1
-        self.counts["gpu_last_copy" if gpu else "ssd_last_copy"] += 1
+        tier = "gpu" if gpu else "cpu" if cpu else "ssd"
+        self.counts[f"{tier}_last_copy"] += 1
         if self.depths is not None:
             self.lost[key] = digest
             self.lost.move_to_end(key)
@@ -1234,6 +1245,13 @@ class LayerTierCache:
             eligible = [
                 k for k in self.files if k not in protected and k not in retiring
             ]
+            if self.rank_primary:
+                # Every remaining primary row is idle and lacks a duplicate.
+                # Do not write a low-value row just to erase a useful file.
+                assert self.rank_eviction is not None and self.verify_sources
+                eligible.extend(
+                    k for k in idle if k not in protected and k not in retiring
+                )
             limit = min(max_evictions, len(candidates))
             selected = eligible[:limit]
             changed = 0
@@ -1258,18 +1276,34 @@ class LayerTierCache:
                 selected = chosen
             if selected and self.failed_writes:
                 raise OSError("Previous SSD write failed, CPU retained")
+            # Validate every primary source before removing any originals.
+            primary: dict[OffloadKey, bytes] = {}
             for key in selected:
-                digest = self.files[key]
+                if key not in self.files:
+                    chunk = self.policy.chunks[key]
+                    assert chunk.is_ready and chunk.ref_cnt == 0
+                    digest = self.page_digest(key, int(chunk.chunk_id))
+                    if digest is None:
+                        raise ValueError("Missing digest for primary eviction")
+                    primary[key] = digest
+            for key in selected:
+                digest = primary[key] if key in primary else self.files[key]
                 if (trace := self.allocation_trace) is not None:
                     trace.emit(
                         "last_copy",
                         key=key.hex(),
                         digest=digest.hex() if digest is not None else None,
                     )
-                self.discard_file(key)
-                self.record_loss(key, digest=digest)
+                if key in primary:
+                    self.discard_cpu(key, reason="last_copy")
+                    self.counts["cpu_released"] += 1
+                else:
+                    self.discard_file(key)
+                self.record_loss(key, cpu=key in primary, digest=digest)
             if selected and self.eviction_callback is not None:
                 self.eviction_callback(selected, len(eligible), changed)
+            if primary:
+                return len(primary)
 
         spill = candidates[: self.available]
         if spill:

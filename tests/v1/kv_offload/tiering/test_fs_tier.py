@@ -1178,3 +1178,62 @@ def test_last_copy_stable_layer_order(layer_files, depths, protect, retire, expe
             )
     manager.reset_cache()
     assert not cache.lost and cache.available == 3
+
+
+@pytest.mark.parametrize("remove", ["cpu", "both", "invalid", "bad_digest"])
+def test_batch_selection_includes_idle_cpu_last_copies(
+    layer_files, remove, monkeypatch
+):
+    cache, disk = layer_files
+    manager = cache.owner
+    cache.depths = (0,)
+    cache.page_bytes = (8,)
+    cache.verify_sources = True
+    cache.rank_primary = True
+    cache.write(disk, _CTX)
+    cache.fs.drain_jobs()
+    manager._process_finished_jobs()
+    for k in disk:
+        cache.discard_cpu(k)
+    cpu = [key(n) for n in (3, 4, 5)]
+    manager.prepare_store(cpu, _CTX)
+    manager.complete_store(cpu, _CTX)
+    cache.ends.update(dict.fromkeys(cpu, 16))
+    digest = cache.page_digest(cpu[1], int(cache.policy.get(cpu[1]).chunk_id))
+    limit = 2 if remove in ("both", "bad_digest") else 1
+
+    def choose(eligible, count):
+        assert count == limit
+        assert set(eligible) == {cpu[1], disk[1], disk[2]}
+        if remove == "invalid":
+            return [cpu[0]]
+        return [disk[1], cpu[1]] if count == 2 else [cpu[1]]
+
+    cache.rank_eviction = choose
+
+    def reserve(n):
+        return cache.make_room(
+            2,
+            _CTX,
+            {cpu[0], disk[0]},
+            set().__contains__,
+            max_evictions=n,
+            retiring={cpu[2]},
+        )
+
+    assert not reserve(0) and not cache.lost
+    if remove in ("invalid", "bad_digest"):
+        if remove == "bad_digest":
+            monkeypatch.setattr(cache, "page_digest", lambda *_: None)
+        with pytest.raises(ValueError):
+            reserve(limit)
+        assert all(cache.in_cpu(k) for k in cpu)
+        assert set(cache.files) == set(disk) and not cache.lost
+        return
+    assert reserve(limit) == 1
+    assert not cache.in_cpu(cpu[1]) and cache.lost[cpu[1]] == digest
+    assert cache.in_cpu(cpu[0]) and cache.in_cpu(cpu[2])
+    assert cache.counts["cpu_last_copy"] == 1
+    assert cache.counts["ssd_last_copy"] == limit - 1
+    assert len(cache.lost) == limit and not manager.has_pending_work()
+    assert cache.counts["ssd_write"] == 3

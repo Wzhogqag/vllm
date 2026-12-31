@@ -5,17 +5,23 @@
 import re
 import time
 from collections import Counter, OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from itertools import accumulate
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_manager import LayerRestore
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, LayerRestore
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     make_block_hash_with_group_id,
+)
+from vllm.v1.core.layerwise_policy import (
+    LayerwiseCosts,
+    discount_ancestors,
+    select_last_copies,
 )
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -35,7 +41,7 @@ if TYPE_CHECKING:
         LayerOffload,
     )
     from vllm.v1.core.kv_cache_coordinator import JointBlockLookup
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 
@@ -122,6 +128,27 @@ def validate_recovery_config(config: "VllmConfig", kv: KVCacheConfig) -> None:
         raise ValueError("Layerwise recovery requires a common aligned block size")
 
 
+class RestoreEstimate(NamedTuple):
+    local_tokens: int
+    transfer_us: float
+    use_local: tuple[KVCacheBlocks, int, int] | None = None
+
+
+class RepairCandidate(NamedTuple):
+    cols: int
+    missing: list[int]
+    local: list[dict[int, KVCacheBlock]]
+    external: dict[int, dict[int, KVCacheBlock]]
+    chunks: tuple[int, ...]
+    expected: dict[tuple[int, int], bytes]
+
+
+class RepairStart(NamedTuple):
+    start: int
+    chunks: tuple[int, ...]
+    sources: dict[int, list[KVCacheBlock]]
+
+
 @dataclass
 class PausedPrefill:
     """One private, completed boundary. Only the recurrent states stay pinned."""
@@ -178,6 +205,10 @@ class LayerwiseCacheRecovery:
         joint_staging: bool = False,
         cost_repair: bool = False,
         cost_eviction: bool = False,
+        time_admission: bool = False,
+        batch_eviction: bool = False,
+        time_repair: bool = False,
+        costs_us: dict[str, float] | None = None,
     ):
         self.manager = manager
         self.pool = manager.block_pool
@@ -201,7 +232,17 @@ class LayerwiseCacheRecovery:
                 assert isinstance(spec, FullAttentionSpec)
                 widths.append(spec.unpadded_page_size_bytes)
         self.layers.cache.page_bytes = tuple(widths)
-        self.layers.cache.verify_sources = verify_sources
+        self.time_admission = time_admission
+        self.time_repair = time_repair
+        self.costs = (
+            LayerwiseCosts.parse(costs_us)
+            if time_repair or time_admission or batch_eviction
+            else None
+        )
+        self.pending_io: tuple[str, int, int] | None = None
+        self.layers.cache.verify_sources = (
+            verify_sources or time_repair or time_admission or batch_eviction
+        )
         self.layers.joint_staging = joint_staging
         self.cost_repair = cost_repair
         # A prefix hash identifies tokens, not the numerical history of a
@@ -212,6 +253,9 @@ class LayerwiseCacheRecovery:
         self.paths: OrderedDict[BlockHash, tuple[BlockHash, ...]] = OrderedDict()
         self.path_columns = 0
         self.layers.cache.rank_eviction = self._rank_eviction if cost_eviction else None
+        self.layers.cache.rank_primary = batch_eviction
+        if batch_eviction:
+            self.layers.cache.rank_eviction = self._rank_batch
         self.linear = {
             i
             for i, g in enumerate(self.groups)
@@ -222,19 +266,19 @@ class LayerwiseCacheRecovery:
         self.attempted: set[str] = set()
         self.audit_callback = None
         self.stats: Counter[str] = Counter()
-        self.peak_admission = peak_admission
+        self.peak_admission = peak_admission or time_admission
         self.resume_prefill = resume_prefill
         self.paused: PausedPrefill | None = None
         self.completed: dict[str, tuple[int, BlockHash]] = {}
         if cold_prefill not in ("full", "wait", "aligned") or (
-            cold_prefill != "full" and not peak_admission
+            cold_prefill != "full" and not self.peak_admission
         ):
             raise ValueError(
                 "Cold prefill requires full, or wait/aligned with peak admission"
             )
         self.cold_prefill = cold_prefill
         self.window: tuple[Request, int] | None = None
-        if (peak_admission or resume_prefill) and any(
+        if (self.peak_admission or resume_prefill) and any(
             isinstance(g.kv_cache_spec, MambaSpec)
             and g.kv_cache_spec.num_prefill_checkpoint_blocks
             for g in self.groups
@@ -619,7 +663,152 @@ class LayerwiseCacheRecovery:
         self.stats["shared_full_removed"] += sum(len(owners(k)) > 1 for k in selected)
         return selected
 
-    def _candidate(self, request: Request, common: int):
+    def _rank_batch(self, eligible: list[OffloadKey], limit: int) -> list[OffloadKey]:
+        """Account for shared Full rows, missing states and earlier choices."""
+        started = time.perf_counter_ns()
+        costs = self.costs
+        assert costs is not None
+        cache = self.layers.cache
+        total = len(self.groups)
+        readers: dict[OffloadKey, list[BlockHash]] = {}
+        plans: dict[BlockHash, list[float]] = {}
+        damage = dict.fromkeys(self.paths, 0)
+        gpu = self.pool.cached_block_hash_to_block
+        candidates = set(eligible)
+        for h, path in self.paths.items():
+            checks = [0] * total
+            transfers = [0.0] * total
+            for gid, depth in enumerate(self.depths):
+                for col in (len(path) - 1,) if gid in self.linear else range(len(path)):
+                    raw = make_block_hash_with_group_id(path[col], gid)
+                    key = OffloadKey(raw)
+                    checks[depth] += 1
+                    if key in candidates:
+                        readers.setdefault(key, []).append(h)
+                    if gpu.get_one_block(raw) is not None:
+                        checks[depth] += 1
+                        continue
+                    if cache.in_cpu(key):
+                        checks[depth] += 1
+                        transfers[depth] += costs.cpu_to_gpu
+                        continue
+                    if key in cache.files:
+                        transfers[depth] += costs.ssd_read + costs.cpu_to_gpu
+                        continue
+                    if key in cache.writing or key in cache.reading:
+                        continue
+                    cost = (
+                        depth + 1
+                        if h in self.history and cache.lost.get(key)
+                        else total
+                    )
+                    damage[h] = max(damage[h], cost)
+            plans[h] = costs.replay_costs(
+                len(path) * self.block_size, checks, transfers
+            )
+        discount_ancestors(self.paths, plans, damage)
+        groups: dict[tuple[int, tuple[BlockHash, ...]], list[OffloadKey]] = {}
+        for key in eligible:
+            deps = tuple(readers.get(key, ()))
+            depth = self.depths[get_offload_group_idx(key)] + 1
+            if not deps:
+                # A forgotten path gives no proof that a replay is possible.
+                h = BlockHash(get_offload_block_hash(key))
+                if h not in plans:
+                    native = cache.ends[key] * costs.token_layer * total
+                    plans[h] = [0.0] * total + [native]
+                damage.setdefault(h, 0)
+                deps = (h,)
+                depth = total
+            elif (key in cache.files and not cache.files[key]) or any(
+                h not in self.history for h in deps
+            ):
+                depth = total
+            groups.setdefault((depth, deps), []).append(key)
+        selected = select_last_copies(groups, plans, damage, total, limit)
+        self.stats["eviction_ns"] += time.perf_counter_ns() - started
+        self.stats["batch_evictions"] += 1
+        self.stats["shared_full_eligible"] += sum(
+            len(readers.get(key, ())) > 1 for key in eligible
+        )
+        self.stats["shared_full_removed"] += sum(
+            len(readers.get(key, ())) > 1 for key in selected
+        )
+        return selected
+
+    def note_wait(self, request: Request) -> None:
+        cache = self.layers.cache
+        if self.time_admission and (cache.reading or cache.writing or self.layers.pins):
+            self.pending_io = (
+                request.request_id,
+                cache.io_version,
+                time.perf_counter_ns(),
+            )
+
+    def still_waiting(self, request: Request) -> bool:
+        """A repeated poll never reuses a hit list or an allocation decision."""
+        if self.pending_io is None:
+            return False
+        rid, version, started = self.pending_io
+        if rid != request.request_id:
+            return False
+        cache = self.layers.cache
+        self.layers.manager._maybe_process_finished_jobs()
+        if cache.io_version == version and (
+            cache.reading or cache.writing or self.layers.pins
+        ):
+            self.stats["deferred_lookups"] += 1
+            return True
+        self.stats["wait_io_ns"] += time.perf_counter_ns() - started
+        self.pending_io = None
+        return False
+
+    def _transfer_cost(
+        self,
+        external: dict[int, dict[int, KVCacheBlock]],
+        rebuild_tokens: int,
+        end_layer: int = 0,
+    ) -> float:
+        assert self.costs is not None
+        keys: set[OffloadKey] = set()
+        for gid, columns in external.items():
+            if self.depths[gid] >= end_layer:
+                for block in columns.values():
+                    assert block.block_hash is not None
+                    keys.add(OffloadKey(block.block_hash))
+        full = len(self.groups) - len(self.linear)
+        return self.costs.transfer(
+            self.layers.cache, keys, max(0, rebuild_tokens) // self.block_size * full
+        )
+
+    def price_restore(self, request: Request, restore: LayerRestore) -> RestoreEstimate:
+        """Share the dry GPU lookup and the read estimate with repair planning."""
+        assert self.costs is not None
+        local = self.manager.get_computed_blocks(request, emit_events=False)
+        end = local[1]
+        transfer = self._transfer_cost(restore.holes, restore.tokens - end)
+        compute = (restore.tokens - end) * len(self.groups) * self.costs.token_layer
+        if not self.time_admission:
+            # A non-stageable restore will eventually fall back to the GPU.
+            return RestoreEstimate(
+                end, compute if transfer == float("inf") else transfer
+            )
+        if transfer < compute:
+            return RestoreEstimate(end, transfer)
+        self.stats["local_prefills"] += 1
+        self.emit(
+            "local_prefill",
+            request=request.request_id,
+            local=end,
+            joint=restore.tokens,
+            transfer_us=None if transfer == float("inf") else transfer,
+            compute_us=compute,
+        )
+        if self.manager.enable_kv_cache_events:
+            local = self.manager.get_computed_blocks(request)
+        return RestoreEstimate(end, 0.0, local)
+
+    def _candidates(self, request: Request, common: int) -> Iterator[RepairCandidate]:
         """Search aligned endpoints. Absence alone never proves eviction."""
         cache = self.layers.cache
         hashes = request.block_hashes
@@ -669,21 +858,23 @@ class LayerwiseCacheRecovery:
                     if not chunks or sum(chunks) != cols * self.block_size:
                         self.stats["missing_history"] += 1
                         continue
-                    return cols, sorted(missing), local, external, chunks, expected
-        return None
+                    yield RepairCandidate(
+                        cols, sorted(missing), local, external, chunks, expected
+                    )
 
-    def _restart(
+    def _restarts(
         self,
         request: Request,
         chunks: tuple[int, ...],
         end_layer: int,
         headroom: int,
-    ) -> tuple[int, tuple[int, ...], dict[int, list[KVCacheBlock]]]:
+    ) -> Iterator[RepairStart]:
         """Only restart at a completed producer cut with every low input on GPU."""
         low = [gid for gid, d in enumerate(self.depths) if d < end_layer]
         # The initial state must not alias either of the two private destinations.
         if headroom < sum(g in self.linear for g in low):
-            return 0, chunks, {}
+            yield RepairStart(0, chunks, {})
+            return
         hashes = request.block_hashes
         stops = list(accumulate(chunks))
         for step in range(len(chunks) - 1, 0, -1):
@@ -707,10 +898,73 @@ class LayerwiseCacheRecovery:
                     continue
                 break
             else:
-                return start, chunks[step:], sources
-        return 0, chunks, {}
+                yield RepairStart(start, chunks[step:], sources)
+        yield RepairStart(0, chunks, {})
 
-    def prepare(self, request: Request, common: int, reserved: int = 0) -> bool:
+    def _timed_plan(
+        self,
+        request: Request,
+        common: int,
+        ordinary: RestoreEstimate | None,
+        headroom: int,
+    ) -> tuple[RepairCandidate, RepairStart] | None:
+        costs = self.costs
+        assert costs is not None
+        normal_io = ordinary.transfer_us if ordinary else 0.0
+        local = ordinary.local_tokens if ordinary else common
+        best = None
+        best_gain = 0.0
+        options = 0
+        for candidate in self._candidates(request, common):
+            end = candidate.missing[-1] + 1
+            tokens = candidate.cols * self.block_size
+            # The ordinary suffix after this boundary is common to both.
+            saved = (tokens - common) * len(self.groups) * costs.token_layer
+            transfer = self._transfer_cost(candidate.external, tokens - local, end)
+            for restart in self._restarts(request, candidate.chunks, end, headroom):
+                options += 1
+                compute = (tokens - restart.start) * end * costs.token_layer
+                checks = 0
+                first = restart.start // self.block_size
+                for gid, depth in enumerate(self.depths):
+                    if depth < end:
+                        # Each recomputed page plus any GPU original. Disk
+                        # originals already have a digest from the spill.
+                        checks += 1 if gid in self.linear else candidate.cols - first
+                        checks += sum(col >= first for col in candidate.local[gid])
+                        for col, original in candidate.external.get(gid, {}).items():
+                            assert original.block_hash is not None
+                            if col >= first and self.layers.cache.in_cpu(
+                                OffloadKey(original.block_hash)
+                            ):
+                                checks += 1
+                estimate = (
+                    compute
+                    + transfer
+                    + checks * costs.gpu_check
+                    + len(restart.chunks) * costs.wait
+                )
+                gain = saved + normal_io - estimate
+                if gain > best_gain:
+                    best = candidate, restart
+                    best_gain = gain
+        self.stats["timed_options"] += options
+        if options and best is None:
+            self.stats["time_skips"] += 1
+            self.attempted.add(request.request_id)
+            self.emit(
+                "time_skip", request=request.request_id, common=common, options=options
+            )
+        return best
+
+    def prepare(
+        self,
+        request: Request,
+        common: int,
+        reserved: int = 0,
+        *,
+        ordinary: RestoreEstimate | None = None,
+    ) -> bool:
         """True holds the waiting queue for a retry or an isolated repair."""
         assert self.active is None
         if (
@@ -745,7 +999,14 @@ class LayerwiseCacheRecovery:
             return False
         started = time.perf_counter_ns()
         try:
-            candidate = self._candidate(request, common)
+            if self.time_repair:
+                plan = self._timed_plan(
+                    request, common, ordinary, free - reserved - budget
+                )
+                candidate = plan[0] if plan else None
+            else:
+                plan = None
+                candidate = next(self._candidates(request, common), None)
             if candidate is None:
                 if trace is not None:
                     trace.emit("no_candidate")
@@ -755,10 +1016,12 @@ class LayerwiseCacheRecovery:
             length = cols * self.block_size
             start = 0
             sources: dict[int, list[KVCacheBlock]] = {}
-            if self.cost_repair:
+            if plan:
+                start, chunks, sources = plan[1]
+            elif self.cost_repair:
                 if self.layers.cache.verify_sources and len(chunks) > 1:
-                    start, chunks, sources = self._restart(
-                        request, chunks, end, free - reserved - budget
+                    start, chunks, sources = next(
+                        self._restarts(request, chunks, end, free - reserved - budget)
                     )
                 # Only charge compute that differs before the common end.
                 # This is a work bound, not a time or bandwidth estimate.
@@ -807,7 +1070,10 @@ class LayerwiseCacheRecovery:
                     slots=count,
                     missing=len(expected),
                 )
+            before = time.perf_counter_ns()
             ready = self.layers.prepare(request, count, hits, restore)
+            if self.time_repair or self.time_admission:
+                self.stats["tier_prepare_ns"] += time.perf_counter_ns() - before
             if trace is not None:
                 trace.emit(
                     "repair_ready"
@@ -818,6 +1084,7 @@ class LayerwiseCacheRecovery:
                 )
             if ready is None:
                 self.stats["tier_retries"] += 1
+                self.note_wait(request)
                 return True
             if not ready:
                 self.stats["restore_fallbacks"] += 1
@@ -1165,6 +1432,8 @@ class LayerwiseCacheRecovery:
         self.active = None
 
     def forget(self, request_id: str) -> None:
+        if self.pending_io and self.pending_io[0] == request_id:
+            self.pending_io = None
         if self.window is not None and self.window[0].request_id == request_id:
             self.window = None
         self.completed.pop(request_id, None)

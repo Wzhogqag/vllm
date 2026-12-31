@@ -8063,3 +8063,253 @@ def test_tier_pause_relinquishes_states_before_preemption(pressure_scheduler):
         [a.request_id, b.request_id], RequestStatus.FINISHED_ABORTED
     )
     assert pool.get_num_free_blocks() == 3712
+
+
+def _timed_recovery(scheduler, layers, **kwargs):
+    from vllm.v1.core.layerwise_recovery import LayerwiseCacheRecovery
+
+    recovery = LayerwiseCacheRecovery(
+        scheduler.kv_cache_manager,
+        scheduler.layer_lookup,
+        layers,
+        4,
+        verify_sources=True,
+        peak_admission=True,
+        joint_staging=True,
+        **kwargs,
+    )
+    scheduler.layerwise_recovery = recovery
+    return recovery
+
+
+def _unit_costs(**overrides):
+    return (
+        dict(
+            token_layer=1.0,
+            gpu_check=1.0,
+            ssd_read=1.0,
+            cpu_to_gpu=1.0,
+            ssd_write=1.0,
+            wait=1.0,
+        )
+        | overrides
+    )
+
+
+@pytest.mark.parametrize("bad", [True, 0, -1, float("inf"), float("nan"), "4"])
+def test_tier_invalid_time_estimate(tier_scheduler, bad):
+    scheduler, _, layers, _ = tier_scheduler
+    with pytest.raises(ValueError, match="token_layer"):
+        _timed_recovery(
+            scheduler, layers, time_repair=True, costs_us=_unit_costs(token_layer=bad)
+        )
+
+
+def test_tier_time_admission_avoids_expensive_disk_read(tier_scheduler):
+    scheduler, req, layers, _ = tier_scheduler
+    recovery = _timed_recovery(
+        scheduler, layers, time_admission=True, costs_us=_unit_costs(ssd_read=100)
+    )
+    files = dict(layers.cache.files)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {req.request_id: 13}
+    assert not out.kv_connector_metadata.load_jobs
+    assert not layers.manager.has_pending_work()
+    assert layers.cache.files == files and not layers.cache.counts["ssd_read"]
+    assert recovery.stats["local_prefills"] == 1
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert layers.pool.get_num_free_blocks() == 128
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_tier_wait_for_receipt_before_replanning(tier_scheduler, monkeypatch, cancel):
+    scheduler, req, layers, _ = tier_scheduler
+    cache = layers.cache
+    recovery = _timed_recovery(
+        scheduler, layers, time_admission=True, costs_us=_unit_costs()
+    )
+    # The fixture spilled before verification was enabled. Give the two
+    # disk sources the matching digests of their zero-filled rows.
+    for key in cache.files:
+        cache.files[key] = cache.page_digest(key, 0)
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert cache.reading
+    with monkeypatch.context() as m:
+        m.setattr(layers.manager, "_process_finished_jobs", lambda: None)
+        m.setattr(
+            scheduler.kv_cache_manager,
+            "get_joint_blocks",
+            Mock(side_effect=AssertionError),
+        )
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert recovery.stats["deferred_lookups"] == 1
+    if cancel:
+        scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    cache.fs.drain_jobs()
+    jobs = scheduler.schedule().kv_connector_metadata.load_jobs
+    if cancel:
+        assert not jobs and not recovery.pending_io and not cache.reading
+    else:
+        assert len(jobs) == 1 and cache.counts["ssd_read"] == 2
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading import common
+
+        scheduler._update_from_kv_xfer_finished(
+            KVConnectorOutput(
+                finished_recving={req.request_id},
+                kv_connector_worker_meta=common.OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(jobs, 1)
+                ),
+            )
+        )
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+        scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not recovery.pending_io and layers.pool.get_num_free_blocks() == 128
+
+
+@pytest.mark.parametrize("expensive", [False, True])
+def test_tier_time_repair_compares_shorter_prefix(tier_scheduler, expensive):
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    scheduler, req, layers, sources = tier_scheduler
+    cache, pool = layers.cache, layers.pool
+    r = _timed_recovery(
+        scheduler,
+        layers,
+        time_repair=True,
+        costs_us=_unit_costs(gpu_check=100 if expensive else 1),
+    )
+    for key, end in sources.items():
+        (page,) = pool.get_new_blocks(1)
+        pool._insert_block_hash(key, page, end)
+        pool.free_blocks([page])
+    # At 12 tokens only the first layer needs replay. At 16 tokens all
+    # three lower layers do. Both can safely start after token eight.
+    for gid, col in ((0, 2), (2, 3)):
+        h = req.block_hashes[col]
+        (page,) = pool.get_cached_block(h, [gid])
+        pool.evict_blocks({page.block_id})
+        cache.record_loss(make_block_hash_with_group_id(h, gid), digest=b"x" * 32)
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        r.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    assert not r.prepare(req, 8, reserved=128)
+    assert r.stats["budget_skips"] and not r.attempted
+    assert r.prepare(req, 8) == (not expensive)
+    if expensive:
+        assert not r.active and r.stats["time_skips"] == 1
+        assert not layers.manager.has_pending_work()
+    else:
+        assert r.active and r.active.num_tokens == 12 and r.active.start == 8
+        assert r.active.end_layer == 1 and r.active.chunks == (4,)
+        assert r.stats["timed_options"] >= 4
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert not r.active and not r.attempted and pool.get_num_free_blocks() == 128
+
+
+def test_tier_batch_eviction_updates_marginal_cost(tier_scheduler, monkeypatch):
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    scheduler, req, layers, _ = tier_scheduler
+    recovery = _timed_recovery(
+        scheduler, layers, batch_eviction=True, costs_us=_unit_costs()
+    )
+    for end in range(4, 17, 4):
+        req.num_computed_tokens = end
+        recovery.record_chunk(req, 4)
+    req.num_computed_tokens = 0
+    cache = layers.cache
+    early, next_layer, late, shared = [
+        make_block_hash_with_group_id(req.block_hashes[col], group)
+        for col, group in ((1, 0), (1, 1), (3, 0), (0, 3))
+    ]
+    for key in (early, next_layer, late, shared):
+        monkeypatch.setitem(cache.files, key, b"x" * 32)
+    assert cache.rank_eviction([shared, late, early, next_layer], 2) == [
+        early,
+        next_layer,
+    ]
+    # No digest would make this endpoint impossible to repair.
+    monkeypatch.setitem(cache.files, early, None)
+    assert cache.rank_eviction([shared, early, late], 1) == [late]
+    assert not cache.lost
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+
+
+def test_tier_transfer_prices_only_incremental_writes(tier_scheduler):
+    from vllm.v1.core.layerwise_policy import LayerwiseCosts
+
+    scheduler, _, layers, _ = tier_scheduler
+    cache = layers.cache
+    prices = LayerwiseCosts.parse(_unit_costs(ssd_write=8))
+    disk = set(cache.files)
+    assert len(disk) == 2
+    ctx = next(iter(layers.scheduler._req_status.values())).req_context
+    # Fill the three unused primary slots. Neither disk row has a CPU copy.
+    keys = [bytes([i]) * 36 for i in range(10, 13)]
+    cache.owner.prepare_store(keys, ctx)
+    cache.owner.complete_store(keys, ctx)
+    assert cache.cpu._get_num_free_chunks() == 0
+    assert prices.transfer(cache, disk) == 23
+    assert prices.transfer(cache, disk, replacement_slots=1) == 15
+    assert prices.transfer(cache, disk, replacement_slots=2) == 6
+    assert prices.transfer(cache, disk.union(keys)) == float("inf")
+    assert not cache.owner.has_pending_work()
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+
+
+def test_tier_reuse_backed_gpu_rows_after_blanks(tier_scheduler):
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    scheduler, req, layers, sources = tier_scheduler
+    _timed_recovery(scheduler, layers, batch_eviction=True, costs_us=_unit_costs())
+    cache, pool = layers.cache, layers.pool
+    pages = pool.get_new_blocks(pool.get_num_free_blocks())
+    blank, unique, held, stale, backed = pages[:5]
+    pool._insert_block_hash(
+        make_block_hash_with_group_id(req.block_hashes[0], 1), unique, 4
+    )
+    for page, (key, end) in zip((held, stale, backed), sources.items(), strict=True):
+        pool._insert_block_hash(key, page, end + (4 if page is stale else 0))
+    pool.free_blocks(pages[:5])
+    hits = ([held],)
+    before = layers._victims(3, hits)
+    assert [p for p, _ in before] == [unique]
+    assert not layers._prefer_backed(before, hits)  # spare CPU slots
+    ctx = layers.scheduler._req_status[req.request_id].req_context
+    keys = [bytes([i]) * 36 for i in range(10, 13)]
+    cache.owner.prepare_store(keys, ctx)
+    cache.owner.complete_store(keys, ctx)
+    assert layers.prepare(req, 3, hits, None)
+    assert [p for p, _ in layers.victims] == [backed]
+    assert pool.free_block_queue.get_all_free_blocks() == [
+        blank,
+        backed,
+        unique,
+        held,
+        stale,
+    ]
+    assert not cache.writing and not layers.pins
+    pool.free_blocks(pages[5:])
+    scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    assert pool.get_num_free_blocks() == 128
+
+
+def test_tier_discount_keeps_branches_and_unrecoverable_cost():
+    from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.core.layerwise_policy import discount_ancestors
+
+    a, b, c, d = (BlockHash(bytes([i])) for i in range(4))
+    paths = {a: (a,), b: (a, b), c: (a, b, c), d: (a, d)}
+    costs = {h: [0.0, 1.0, 2.0 * len(path)] for h, path in paths.items()}
+    damage = dict.fromkeys(paths, 0)
+    discount_ancestors(paths, costs, damage)
+    # A fork is valuable even when both children are available. The state
+    # at b may be replayed, but destroying it altogether is still costly.
+    assert costs[a] == [0.0, 1.0, 2.0]
+    assert costs[b] == [0.0, 0.0, 4.0]
+    assert costs[c] == [0.0, 1.0, 6.0]
+    costs[b] = [0.0, 1.0, 4.0]
+    damage[c] = 2
+    discount_ancestors(paths, costs, damage)
+    assert costs[b] == [0.0, 1.0, 4.0]
