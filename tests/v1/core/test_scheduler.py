@@ -8200,7 +8200,9 @@ def test_tier_wait_for_receipt_before_replanning(tier_scheduler, monkeypatch, ca
 
 
 @pytest.mark.parametrize("expensive", [False, True])
-def test_tier_time_repair_compares_shorter_prefix(tier_scheduler, expensive):
+def test_tier_time_repair_compares_shorter_prefix(
+    tier_scheduler, expensive, monkeypatch
+):
     from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 
     scheduler, req, layers, sources = tier_scheduler
@@ -8228,6 +8230,15 @@ def test_tier_time_repair_compares_shorter_prefix(tier_scheduler, expensive):
     req.num_computed_tokens = 0
     assert not r.prepare(req, 8, reserved=128)
     assert r.stats["budget_skips"] and not r.attempted
+    with monkeypatch.context() as view:
+        lookup = Mock(wraps=r.lookup.get_cached_block)
+        view.setattr(r.lookup, "get_cached_block", lookup)
+        assert [c.cols for c in r._candidates(req, 8)] == [4, 3]
+        # The four Full columns are shared across both endpoints. A new
+        # search must still notice a missing eviction record at token 12.
+        assert sum(c.args[1] == [3] for c in lookup.call_args_list) == 4
+        view.delitem(cache.lost, make_block_hash_with_group_id(req.block_hashes[2], 0))
+        assert [c.cols for c in r._candidates(req, 8)] == [4]
     assert r.prepare(req, 8) == (not expensive)
     if expensive:
         assert not r.active and r.stats["time_skips"] == 1
@@ -8238,6 +8249,45 @@ def test_tier_time_repair_compares_shorter_prefix(tier_scheduler, expensive):
         assert r.stats["timed_options"] >= 4
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
     assert not r.active and not r.attempted and pool.get_num_free_blocks() == 128
+
+
+def test_tier_batch_matches_exhaustive_marginal_scores():
+    """Compare every chosen key, including ties and partially taken groups."""
+    import random
+
+    from vllm.v1.core.layerwise_policy import select_last_copies
+
+    rng = random.Random(58)
+    for _ in range(200):
+        layers = rng.randrange(2, 10)
+        readers = [bytes([i]) for i in range(rng.randint(1, 10))]
+        # Repeated values cover discounted ancestors and zero marginal costs.
+        costs = {h: sorted(rng.choices(range(6), k=layers + 1)) for h in readers}
+        damage = {h: rng.randint(0, layers) for h in readers}
+        groups = {}
+        count = rng.randint(2, 80)
+        for i in range(count):
+            deps = tuple(rng.sample(readers, rng.randint(1, len(readers))))
+            item = rng.randint(1, layers), deps
+            groups.setdefault(item, []).append(bytes([i]))
+        limit = rng.randrange(count + 1)
+        pending, current = groups.copy(), damage.copy()
+        selected = []
+        while len(selected) < limit:
+            remaining = limit - len(selected)
+            scores = {}
+            for (depth, deps), keys in pending.items():
+                active = [h for h in deps if depth > current[h]]
+                work = sum(costs[h][depth] - costs[h][current[h]] for h in active)
+                lost = len(active) if depth == layers else 0
+                pages = min(remaining, len(keys))
+                scores[depth, deps] = work / pages, lost / pages
+            best = min(pending, key=scores.__getitem__)
+            selected.extend(pending.pop(best)[:remaining])
+            for h in best[1]:
+                current[h] = max(current[h], best[0])
+        assert select_last_copies(groups, costs, damage, layers, limit) == selected
+        assert damage == current and groups == pending
 
 
 def test_tier_batch_eviction_updates_marginal_cost(tier_scheduler, monkeypatch):

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pure cost comparisons for serialized, singleton prefix recovery."""
 
+import heapq
 import math
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
@@ -139,9 +140,18 @@ def select_last_copies(
     If two sets lose the same time, prefer keeping a repair path alive.
     Input order breaks ties.
     """
+    if limit <= 0:
+        return []
     selected: list[OffloadKey] = []
+    order = list(groups)
+    dependents: dict[BlockHash, list[int]] = {}
+    for i, (depth, readers) in enumerate(order):
+        for h in readers:
+            if depth > damage[h]:
+                dependents.setdefault(h, []).append(i)
 
-    def score(item: tuple[int, tuple[BlockHash, ...]]) -> tuple[float, float]:
+    def score(i: int) -> tuple[float, float, int]:
+        item = order[i]
         depth, readers = item
         pages = min(limit - len(selected), len(groups[item]))
         loss = 0
@@ -150,12 +160,42 @@ def select_last_copies(
             if depth > damage[h]:
                 loss += depth == total_layers
                 work += costs[h][depth] - costs[h][damage[h]]
-        return work / pages, loss / pages
+        return work / pages, loss / pages, i
 
+    # The original order breaks ties. Losing a dependency can make other
+    # pages cheaper, so refresh all affected priorities before the next pop.
+    # A shrinking remaining budget can only *raise* a per-page cost. We can
+    # safely defer this second kind of update until it reaches the top.
+    current = [score(i) for i in range(len(order))]
+    queue = current.copy()
+    heapq.heapify(queue)
     while len(selected) < limit:
         remaining = limit - len(selected)
-        depth, readers = min(groups, key=score)
-        selected.extend(groups.pop((depth, readers))[:remaining])
+        entry = heapq.heappop(queue)
+        i = entry[2]
+        item = order[i]
+        if entry != current[i] or item not in groups:
+            continue
+        if len(groups[item]) > remaining and (updated := score(i)) != entry:
+            current[i] = updated
+            heapq.heappush(queue, updated)
+            continue
+        depth, readers = item
+        selected.extend(groups.pop(item)[:remaining])
+        affected: set[int] = set()
         for h in readers:
-            damage[h] = max(damage[h], depth)
+            previous = damage[h]
+            if depth > previous:
+                damage[h] = depth
+                if depth == total_layers or costs[h][depth] != costs[h][previous]:
+                    affected.update(dependents.get(h, ()))
+        if len(selected) == limit:
+            break
+        for j in affected:
+            if order[j] in groups and (updated := score(j)) != current[j]:
+                current[j] = updated
+                heapq.heappush(queue, updated)
+        if len(queue) > 2 * len(order):
+            queue = [entry for entry in current if order[entry[2]] in groups]
+            heapq.heapify(queue)
     return selected

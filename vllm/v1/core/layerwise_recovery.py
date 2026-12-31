@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Opt-in, serialized prefix-layer repair for singleton Qwen hybrid caches."""
 
+import functools
 import re
 import time
 from collections import Counter, OrderedDict
@@ -679,34 +680,36 @@ class LayerwiseCacheRecovery:
         damage = dict.fromkeys(self.paths, 0)
         gpu = self.pool.cached_block_hash_to_block
         candidates = set(eligible)
+
+        # Different endpoints may depend on the very same Full column.
+        # Inspect it once per batch, but charge it to every dependent path.
+        @functools.cache
+        def page_cost(block: BlockHash, gid: int) -> tuple[OffloadKey, int, float, int]:
+            raw = make_block_hash_with_group_id(block, gid)
+            key = OffloadKey(raw)
+            if gpu.get_one_block(raw) is not None:
+                return key, 2, 0.0, 0
+            if cache.in_cpu(key):
+                return key, 2, costs.cpu_to_gpu, 0
+            if key in cache.files:
+                return key, 1, costs.ssd_read + costs.cpu_to_gpu, 0
+            if key in cache.writing or key in cache.reading:
+                return key, 1, 0.0, 0
+            loss = self.depths[gid] + 1 if cache.lost.get(key) else total
+            return key, 1, 0.0, loss
+
         for h, path in self.paths.items():
             checks = [0] * total
             transfers = [0.0] * total
             for gid, depth in enumerate(self.depths):
                 for col in (len(path) - 1,) if gid in self.linear else range(len(path)):
-                    raw = make_block_hash_with_group_id(path[col], gid)
-                    key = OffloadKey(raw)
-                    checks[depth] += 1
+                    key, count, transfer, loss = page_cost(path[col], gid)
+                    checks[depth] += count
+                    transfers[depth] += transfer
                     if key in candidates:
                         readers.setdefault(key, []).append(h)
-                    if gpu.get_one_block(raw) is not None:
-                        checks[depth] += 1
-                        continue
-                    if cache.in_cpu(key):
-                        checks[depth] += 1
-                        transfers[depth] += costs.cpu_to_gpu
-                        continue
-                    if key in cache.files:
-                        transfers[depth] += costs.ssd_read + costs.cpu_to_gpu
-                        continue
-                    if key in cache.writing or key in cache.reading:
-                        continue
-                    cost = (
-                        depth + 1
-                        if h in self.history and cache.lost.get(key)
-                        else total
-                    )
-                    damage[h] = max(damage[h], cost)
+                    if loss:
+                        damage[h] = max(damage[h], loss if h in self.history else total)
             plans[h] = costs.replay_costs(
                 len(path) * self.block_size, checks, transfers
             )
@@ -816,6 +819,32 @@ class LayerwiseCacheRecovery:
         """Search aligned endpoints. Absence alone never proves eviction."""
         cache = self.layers.cache
         hashes = request.block_hashes
+
+        # Endpoints share Full columns. Reuse a read only within this dry
+        # search. The next admission attempt after an I/O or allocation
+        # always starts with an empty view, including for missing entries.
+        @functools.cache
+        def source(gid: int, col: int) -> KVCacheBlock | bytes | int | None:
+            found = self.lookup.get_cached_block(hashes[col], [gid])
+            if found:
+                page = found[0]
+                if page.block_hash_num_tokens != (col + 1) * self.block_size:
+                    return None
+                return page
+            k = OffloadKey(make_block_hash_with_group_id(hashes[col], gid))
+            evidence = cache.lost.get(k)
+            if (
+                evidence is None
+                or (self.metadata_only and type(evidence) is not int)
+                or (not self.metadata_only and not isinstance(evidence, bytes))
+                or k in cache.reading
+                or k in cache.writing
+                or cache.policy.get(k) is not None
+                or self.depths[gid] == len(self.groups) - 1
+            ):
+                return None
+            return evidence
+
         bound = min((request.num_tokens - 1) // self.block_size, len(hashes))
         for cols in range(bound, common // self.block_size, -1):
             # Most aligned columns never held an exact recurrent checkpoint.
@@ -831,33 +860,16 @@ class LayerwiseCacheRecovery:
             for gid, depth in enumerate(self.depths):
                 indices = (cols - 1,) if gid in self.linear else range(cols)
                 for col in indices:
-                    found = self.lookup.get_cached_block(hashes[col], [gid])
-                    if not found:
-                        k = OffloadKey(make_block_hash_with_group_id(hashes[col], gid))
-                        evidence = cache.lost.get(k)
-                        if (
-                            evidence is None
-                            or (self.metadata_only and type(evidence) is not int)
-                            or (
-                                not self.metadata_only
-                                and not isinstance(evidence, bytes)
-                            )
-                            or k in cache.reading
-                            or k in cache.writing
-                            or cache.policy.get(k) is not None
-                            or depth == len(self.groups) - 1
-                        ):
-                            break
+                    page = source(gid, col)
+                    if page is None:
+                        break
+                    if isinstance(page, (bytes, int)):
                         missing.add(depth)
-                        expected[gid, col] = evidence
+                        expected[gid, col] = page
+                    elif page.pool is self.pool:
+                        local[gid][col] = page
                     else:
-                        page = found[0]
-                        if page.block_hash_num_tokens != (col + 1) * self.block_size:
-                            break
-                        if page.pool is self.pool:
-                            local[gid][col] = page
-                        else:
-                            external.setdefault(gid, {})[col] = page
+                        external.setdefault(gid, {})[col] = page
                 else:
                     continue
                 break
